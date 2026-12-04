@@ -251,5 +251,5 @@ Already enabled at the radio level by the driver. No per-VAP change needed.
 - Band steering: off -> on
 - Test SSID: off on gateway and one node; still on the node without SSH access
 - 5 GHz: unchanged (ch52 / 160 MHz)
-- Backhaul: star topology, both nodes direct to gateway
+- Backhaul: mesh-controlled, not fixed. First round looked like a star; a later reboot re-formed a chain (gateway -> node A -> node B). Verify per node with `wlanconfig ath15 list` and `iw dev ath16 link`.
 - Client: moved to 5 GHz ch52, ~80-100 Mbps

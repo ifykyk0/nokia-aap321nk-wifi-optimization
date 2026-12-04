@@ -35,7 +35,7 @@ This repo is a field guide plus a reproducible command set. It focuses on **real
 | 5 GHz | ch52 DFS, 160 MHz, 24 dBm | unchanged (max speed) |
 | Band steering | off | **on** (`ssidsteering` running) |
 | Test SSID | on (gateway + nodes) | **off on gateway + one node**; third node not SSH-accessible |
-| Backhaul | chain: gateway -> node A -> node B | **star:** both nodes direct to gateway |
+| Backhaul | chain: gateway -> node A -> node B | **mesh-controlled**; observed chain again after a node reboot (verify per node) |
 | PC Wi-Fi | 2.4 GHz | **5 GHz ch52, 1170/1733 Mbps, -26 dBm** |
 | PC Wi-Fi speed | ~24 Mbps default path | **~80-100 Mbps** |
 | PC Ethernet | ~20-24 Mbps | ~20-24 Mbps (client USB adapter bottleneck) |
@@ -48,23 +48,36 @@ This repo is a field guide plus a reproducible command set. It focuses on **real
 
 > The Ethernet result did **not** improve in this test because the client used a USB Ethernet adapter that negotiated 100 Mbps but delivered only ~24 Mbps. The same backhaul delivered ~80-100 Mbps over Wi-Fi. Always test the client adapter separately before blaming the mesh.
 
+> Second-round LAN throughput tests, topology checks and config-persistence fixes: [`docs/TUNING-ROUND2.md`](docs/TUNING-ROUND2.md).
+
 ---
 
 ## Topology
 
-Before (wireless chain):
+The mesh controller chooses the backhaul path. It is not fixed. Two states
+were observed on the same hardware:
 
-```text
-Gateway  <-- 5 GHz backhaul -->  Node A  <-- 5 GHz backhaul -->  Node B
-```
-
-After (wireless star):
+Star (both nodes direct to the gateway):
 
 ```text
                  +-- 5 GHz backhaul --> Node A
 Gateway  --------+
                  +-- 5 GHz backhaul --> Node B
 ```
+
+Chain (after a node reboot, one node re-associated through the other):
+
+```text
+Gateway  <-- 5 GHz backhaul -->  Node A  <-- 5 GHz backhaul -->  Node B
+```
+
+> Verify the current path with `wlanconfig ath15 list` on the gateway and
+> `iw dev ath16 link` on the node. A chain gives the far node roughly half the
+> airtime of a star.
+>
+> Do **not** force a BSSID on a remote node without physical access. If the
+> forced parent is unreachable, the node drops off the mesh and you lose
+> remote management.
 
 Ethernet backhaul is still recommended when available: it frees airtime and avoids the half-throughput penalty of a wireless mesh hop.
 
@@ -495,6 +508,7 @@ If `nsshtb`, `ecm` and `nf_flow_table_hw` are present, NSS/ECM offload is alread
 
 ```sh
 sh scripts/05-verify.sh
+sh scripts/06-check-drift.sh   # read-only: UCI vs live, exits 1 on drift
 ```
 
 Or manually:
