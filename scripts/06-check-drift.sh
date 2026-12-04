@@ -8,7 +8,7 @@
 # Compares what is saved in UCI with what the radio is actually doing:
 #   - 2.4 / 5 GHz channel and width
 #   - default/previous channel recovery values
-#   - hidden SSID flag (UCI vs hostapd)
+#   - hidden SSID flag (UCI only; confirm live with a scan from another device)
 #   - MAC filter enabled with an empty list
 #   - band steering enabled vs process running
 #
