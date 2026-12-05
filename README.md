@@ -624,6 +624,16 @@ The audit script prints live values on your device. Do not paste raw output into
 
 ---
 
+## Related repositories
+
+- **[nokia-wifi6-guide](https://github.com/ifykyk0/nokia-wifi6-guide)** -
+  enable 802.11ax (Wi-Fi 6) on a Nokia AAP321NK node stuck in 802.11ac using
+  the TR-069 CFG path, with screenshots and verification.
+- **[nokia-wifi6-oneclick](https://github.com/ifykyk0/nokia-wifi6-oneclick)** -
+  one-command flow for the same TR-069 CFG method.
+
+---
+
 ## License
 
 MIT. See [`LICENSE`](LICENSE).
