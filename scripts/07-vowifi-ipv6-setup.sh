@@ -1,0 +1,311 @@
+#!/bin/sh
+#
+# 07-vowifi-ipv6-setup.sh - install the VoWiFi IPv6-passthrough watchdog
+#
+# Usage (on the gateway, as root):
+#   sh 07-vowifi-ipv6-setup.sh
+#   WAN_DEV=eth0 LAN_DEV=br-lan sh 07-vowifi-ipv6-setup.sh
+#
+# What it does:
+#   - detects the WAN interface and global IPv6 /64
+#   - installs /etc/vowifi-ipv6-rules.sh (idempotent one-shot rules)
+#   - installs /etc/vowifi-ipv6.sh (watchdog, every 5 s)
+#   - installs and enables /etc/init.d/vowifi-ipv6 (procd, S99)
+#   - hooks the rules into /etc/firewall.user (survives fw3 reload)
+#   - appends forwarding/proxy-NDP sysctls
+#
+# It does NOT change Wi-Fi, SSIDs, channels or transmit power.
+# Tested on Nokia AAP321NK, OpenWrt 19.07-SNAPSHOT, kernel 5.4.
+#
+# Read docs/VOWIFI-IPV6.md first. Rollback: 08-vowifi-ipv6-rollback.sh
+
+set -eu
+
+[ "$(id -u)" = "0" ] || { echo "Run as root on the router." >&2; exit 1; }
+
+WAN_DEV="${WAN_DEV:-eth0}"
+LAN_DEV="${LAN_DEV:-br-lan}"
+
+for c in ip ip6tables iptables sysctl; do
+  command -v "$c" >/dev/null 2>&1 || {
+    echo "Missing command: $c" >&2
+    exit 1
+  }
+done
+
+if [ ! -x /sbin/ndk_radvd ] && ! pidof ndk_radvd >/dev/null 2>&1; then
+  echo "Warning: ndk_radvd not found. Router advertisements will not work." >&2
+fi
+
+PREFIX=$(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
+  | awk '$1 ~ /^[23][0-9a-fA-F]*:/ && $1 ~ /\/64$/ {print $1; exit}')
+if [ -z "$PREFIX" ]; then
+  echo "Warning: no global /64 on $WAN_DEV yet." >&2
+  echo "The watchdog will apply prefix rules when IPv6 appears." >&2
+else
+  echo "Detected WAN prefix: $PREFIX"
+fi
+
+echo "Installing /etc/vowifi-ipv6.conf ..."
+cat > /etc/vowifi-ipv6.conf <<EOF
+# Interfaces used by the VoWiFi IPv6-passthrough helper.
+WAN_DEV=$WAN_DEV
+LAN_DEV=$LAN_DEV
+EOF
+
+echo "Installing /etc/vowifi-ipv6-rules.sh ..."
+cat > /etc/vowifi-ipv6-rules.sh <<'RULES_EOF'
+#!/bin/sh
+# /etc/vowifi-ipv6-rules.sh
+# Idempotent VoWiFi IPv6-passthrough setup for Nokia AAP321NK (OpenWrt 19.07).
+# Safe to run at boot, after `fw3 reload`, and from the watchdog.
+# It does not modify Wi-Fi, SSIDs, channels, or transmit power.
+
+[ -f /etc/vowifi-ipv6.conf ] && . /etc/vowifi-ipv6.conf
+
+WAN_DEV="${WAN_DEV:-eth0}"
+LAN_DEV="${LAN_DEV:-br-lan}"
+RADVD_CONF="/etc/radvd.conf"
+LOG="/tmp/vowifi-ipv6.log"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+
+# Serialize concurrent runs (watchdog, firewall.user, manual setup).
+LOCK="/var/run/vowifi-ipv6.lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  OLDPID=$(cat "$LOCK/pid" 2>/dev/null || true)
+  if [ -n "$OLDPID" ] && [ -d "/proc/$OLDPID" ]; then
+    exit 0
+  fi
+  rm -rf "$LOCK" 2>/dev/null || true
+  mkdir "$LOCK" 2>/dev/null || exit 0
+fi
+echo $$ > "$LOCK/pid" 2>/dev/null || true
+trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM HUP
+
+# --- 1. IPv6 forwarding + proxy NDP -------------------------------------
+for k in \
+  net.ipv6.conf.all.forwarding \
+  net.ipv6.conf.default.forwarding \
+  net.ipv6.conf.$WAN_DEV.forwarding \
+  net.ipv6.conf.all.proxy_ndp \
+  net.ipv6.conf.$WAN_DEV.proxy_ndp
+do
+  sysctl -w "$k=1" >/dev/null 2>&1
+done
+
+# --- 2. Detect the upstream global /64 ----------------------------------
+PREFIX=""
+for i in 1 2 3 4 5; do
+  PREFIX=$(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
+    | awk '$1 ~ /^[23][0-9a-fA-F]*:/ && $1 ~ /\/64$/ {print $1; exit}')
+  [ -n "$PREFIX" ] && break
+  sleep 1
+done
+
+NET=""
+if [ -n "$PREFIX" ]; then
+  NET="${PREFIX%/64}"
+  NET="${NET%::}"
+fi
+
+# --- 3. Allow LAN global IPv6 through Nokia prefix policy chain ---------
+# Self-healing: keep exactly one ACCEPT rule, even after a race or a manual
+# duplicate insert. `-S` normalizes the match to "-s PREFIX -i DEV -j ACCEPT".
+if [ -n "$PREFIX" ] && ip6tables -nL FORWARD_IPV6_PREFIX >/dev/null 2>&1; then
+  PAT="-s $PREFIX -i $LAN_DEV -j ACCEPT"
+  N=$(ip6tables -S FORWARD_IPV6_PREFIX 2>/dev/null | grep -c -e "$PAT")
+  if [ "$N" -eq 0 ]; then
+    ip6tables -I FORWARD_IPV6_PREFIX 1 -i "$LAN_DEV" -s "$PREFIX" -j ACCEPT 2>/dev/null \
+      && log "accepted LAN prefix $PREFIX in FORWARD_IPV6_PREFIX"
+  elif [ "$N" -gt 1 ]; then
+    i=1
+    while [ "$i" -lt "$N" ]; do
+      ip6tables -D FORWARD_IPV6_PREFIX -i "$LAN_DEV" -s "$PREFIX" -j ACCEPT 2>/dev/null || break
+      i=$((i + 1))
+    done
+    log "removed $((N - 1)) duplicate prefix ACCEPT rule(s) for $PREFIX"
+  fi
+fi
+
+# --- 4. Router advertisement for the same /64 ---------------------------
+RDNSS=$(ip -6 addr show dev "$LAN_DEV" scope link 2>/dev/null \
+  | awk '/inet6 fe80/{print $2}' | cut -d/ -f1 | head -n1)
+[ -n "$RDNSS" ] || RDNSS="fe80::1"
+
+TMP="/etc/radvd.conf.vowifi.$$"
+{
+  echo "interface $LAN_DEV"
+  echo "{"
+  echo "    AdvSendAdvert on;"
+  echo "    AdvManagedFlag off;"
+  echo "    AdvOtherConfigFlag on;"
+  echo "    AdvDefaultPreference medium;"
+  echo "    AdvDefaultLifetime 1800;"
+  echo "    MinRtrAdvInterval 30;"
+  echo "    MaxRtrAdvInterval 100;"
+  if [ -n "$PREFIX" ]; then
+    echo ""
+    echo "    prefix $PREFIX"
+    echo "    {"
+    echo "        AdvOnLink on;"
+    echo "        AdvAutonomous on;"
+    echo "        AdvRouterAddr off;"
+    echo "        AdvValidLifetime 86400;"
+    echo "        AdvPreferredLifetime 14400;"
+    echo "    };"
+  fi
+  echo ""
+  echo "    RDNSS $RDNSS"
+  echo "    {"
+  echo "        AdvRDNSSLifetime 600;"
+  echo "    };"
+  echo "};"
+} > "$TMP"
+
+if ! cmp -s "$TMP" "$RADVD_CONF"; then
+  cp -f "$RADVD_CONF" "$RADVD_CONF.bak" 2>/dev/null || true
+  mv -f "$TMP" "$RADVD_CONF"
+  if [ -n "$(pidof ndk_radvd)" ]; then
+    kill -HUP $(pidof ndk_radvd) 2>/dev/null || true
+  elif [ -x /sbin/ndk_radvd ]; then
+    /sbin/ndk_radvd -C "$RADVD_CONF" -m stderr >/dev/null 2>&1 &
+  fi
+  log "radvd updated prefix=${PREFIX:-none} rdnss=$RDNSS"
+else
+  rm -f "$TMP"
+  if [ -z "$(pidof ndk_radvd)" ] && [ -x /sbin/ndk_radvd ]; then
+    /sbin/ndk_radvd -C "$RADVD_CONF" -m stderr >/dev/null 2>&1 &
+    log "started ndk_radvd"
+  fi
+fi
+
+# --- 5. Proxy NDP + /128 return routes for LAN global addresses ---------
+if [ -n "$NET" ]; then
+  OWN=$(ip -6 addr show 2>/dev/null | awk '/inet6/{print $2}' | cut -d/ -f1)
+  ip -6 neigh show dev "$LAN_DEV" 2>/dev/null | while read -r addr rest; do
+    case "$addr" in ${NET}:*) ;; *) continue ;; esac
+    case "$rest" in *lladdr*) ;; *) continue ;; esac
+    echo "$OWN" | grep -qx "$addr" && continue
+    ip -6 neigh replace proxy "$addr" dev "$WAN_DEV" 2>/dev/null || true
+    ip -6 route replace "$addr/128" dev "$LAN_DEV" 2>/dev/null || true
+  done
+
+  # prune proxy entries that belong to a previous global prefix
+  ip -6 neigh show proxy dev "$WAN_DEV" 2>/dev/null | while read -r addr rest; do
+    case "$addr" in fe80:*|fd*|fc*) continue ;; esac
+    case "$addr" in ${NET}:*) ;; *)
+      ip -6 neigh del proxy "$addr" dev "$WAN_DEV" 2>/dev/null || true
+      ip -6 route del "$addr/128" dev "$LAN_DEV" 2>/dev/null || true
+      log "pruned stale proxy $addr"
+      ;;
+    esac
+  done
+fi
+
+# --- 6. Force client DNS to the router (DNS64/NAT64 AAAA answers) -------
+# Self-healing: keep exactly one tcp and one udp DNAT rule.
+LAN_IP=$(ip -4 addr show dev "$LAN_DEV" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)
+if [ -n "$LAN_IP" ] && iptables -t nat -nL PREROUTING >/dev/null 2>&1; then
+  for proto in tcp udp; do
+    PAT="! -d $LAN_IP/32 -i $LAN_DEV -p $proto -m $proto --dport 53 -j DNAT --to-destination $LAN_IP"
+    N=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -c -e "$PAT")
+    if [ "$N" -eq 0 ]; then
+      iptables -t nat -I PREROUTING 1 -i "$LAN_DEV" ! -d "$LAN_IP/32" -p "$proto" --dport 53 -j DNAT --to-destination "$LAN_IP" 2>/dev/null \
+        && log "added DNS DNAT $proto -> $LAN_IP"
+    elif [ "$N" -gt 1 ]; then
+      i=1
+      while [ "$i" -lt "$N" ]; do
+        iptables -t nat -D PREROUTING -i "$LAN_DEV" ! -d "$LAN_IP/32" -p "$proto" --dport 53 -j DNAT --to-destination "$LAN_IP" 2>/dev/null || break
+        i=$((i + 1))
+      done
+      log "removed $((N - 1)) duplicate DNS DNAT $proto rule(s) -> $LAN_IP"
+    fi
+  done
+fi
+
+exit 0
+RULES_EOF
+
+echo "Installing /etc/vowifi-ipv6.sh ..."
+cat > /etc/vowifi-ipv6.sh <<'WATCH_EOF'
+#!/bin/sh
+# /etc/vowifi-ipv6.sh - watchdog for VoWiFi IPv6 passthrough
+LOG="/tmp/vowifi-ipv6.log"
+RULES="/etc/vowifi-ipv6-rules.sh"
+
+echo "$(date '+%Y-%m-%d %H:%M:%S') watchdog start (pid $$)" >> "$LOG"
+while true; do
+  [ -f "$RULES" ] && sh "$RULES" >/dev/null 2>&1
+  sleep 5
+done
+WATCH_EOF
+
+echo "Installing /etc/init.d/vowifi-ipv6 ..."
+cat > /etc/init.d/vowifi-ipv6 <<'INIT_EOF'
+#!/bin/sh /etc/rc.common
+# VoWiFi IPv6 passthrough watchdog (Nokia AAP321NK / OpenWrt 19.07)
+START=99
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /bin/sh /etc/vowifi-ipv6.sh
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+INIT_EOF
+
+chmod +x /etc/vowifi-ipv6-rules.sh /etc/vowifi-ipv6.sh /etc/init.d/vowifi-ipv6
+
+if ! grep -q '^# VoWiFi IPv6 passthrough$' /etc/sysctl.conf 2>/dev/null; then
+cat >> /etc/sysctl.conf <<'SYSCTL_EOF'
+
+# VoWiFi IPv6 passthrough
+net.ipv6.conf.all.forwarding=1
+net.ipv6.conf.default.forwarding=1
+net.ipv6.conf.eth0.forwarding=1
+net.ipv6.conf.all.proxy_ndp=1
+net.ipv6.conf.eth0.proxy_ndp=1
+SYSCTL_EOF
+fi
+
+if ! grep -q 'vowifi-ipv6-rules' /etc/firewall.user 2>/dev/null; then
+cat >> /etc/firewall.user <<'FW_EOF'
+
+# VoWiFi IPv6 passthrough (dynamic prefix; idempotent)
+if [ -x /etc/vowifi-ipv6-rules.sh ]; then sh /etc/vowifi-ipv6-rules.sh; fi
+FW_EOF
+fi
+
+echo "Applying rules once ..."
+sh /etc/vowifi-ipv6-rules.sh
+
+echo "Enabling service ..."
+/etc/init.d/vowifi-ipv6 enable
+/etc/init.d/vowifi-ipv6 start
+
+sleep 3
+echo
+echo "=== state ==="
+echo "WAN prefix: ${PREFIX:-not detected}"
+echo "--- service ---"
+ps w | grep '[v]owifi-ipv6\.sh' || echo "not running (check /tmp/vowifi-ipv6.log)"
+echo "--- rc.d ---"
+ls -l /etc/rc.d/*vowifi* 2>/dev/null || echo "not enabled"
+echo "--- prefix policy ---"
+ip6tables -S FORWARD_IPV6_PREFIX 2>/dev/null | head
+echo "--- DNS DNAT ---"
+iptables -t nat -S PREROUTING 2>/dev/null | grep -- '--dport 53' || echo "not installed"
+echo "--- proxy NDP ---"
+ip -6 neigh show proxy 2>/dev/null || true
+echo "--- log ---"
+tail -10 /tmp/vowifi-ipv6.log 2>/dev/null || true
+
+echo
+echo "Next: toggle Wi-Fi Calling off/on or airplane mode on/off, then verify:"
+echo "  conntrack -L | grep -E 'dport=4500|proto=50'"
+echo "Rollback: sh 08-vowifi-ipv6-rollback.sh"

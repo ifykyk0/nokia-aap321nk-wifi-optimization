@@ -23,6 +23,7 @@ This repo is a field guide plus a reproducible command set. It focuses on **real
 - OFDMA, MU-MIMO, BSS color and TWT: what is actually supported
 - SQM/QoS: how to test bufferbloat and when to skip SQM
 - WAN side: double NAT, MTU, DNS, NSS/ECM offload
+- Wi-Fi Calling (VoWiFi) over IPv6: radvd, proxy NDP, Nokia's IPv6 prefix policy, DNS64/NAT64
 - Verification and rollback
 
 ---
@@ -40,6 +41,7 @@ This repo is a field guide plus a reproducible command set. It focuses on **real
 | PC Wi-Fi speed | ~24 Mbps default path | **~80-100 Mbps** |
 | PC Ethernet | ~20-24 Mbps | ~20-24 Mbps (client USB adapter bottleneck) |
 | Bufferbloat | idle 42 ms / loaded 41 ms | unchanged (A+) |
+| Wi-Fi Calling | not registering on Wi-Fi | **registers over IPv6 ePDG (IPv6 passthrough)** |
 | WAN | ~100 Mbps forwarded, double NAT | unchanged |
 | OFDMA | on | on |
 | MU-MIMO | UL only | not enabled (peer reports `MU capable: No`) |
@@ -504,6 +506,36 @@ If `nsshtb`, `ecm` and `nf_flow_table_hw` are present, NSS/ECM offload is alread
 
 ---
 
+## Optional - Wi-Fi Calling (VoWiFi) over IPv6
+
+If Wi-Fi Calling does not register and the carrier ePDG is only reachable over IPv6, use the IPv6 passthrough helper. It advertises the WAN `/64` on the LAN, answers proxy NDP upstream, keeps a `/128` return route per client, adds one scoped `ACCEPT` rule in Nokia's `FORWARD_IPV6_PREFIX` chain, and redirects client DNS to the router for DNS64/NAT64 AAAA answers.
+
+```sh
+sh scripts/07-vowifi-ipv6-setup.sh
+```
+
+Verify:
+
+```sh
+ip6tables -S FORWARD_IPV6_PREFIX | head
+ip -6 neigh show proxy
+conntrack -L | grep -E 'dport=4500|proto=50'
+```
+
+Expected: the IPsec flow shows `[ASSURED]` and the phone displays Wi-Fi Calling.
+
+Rollback:
+
+```sh
+sh scripts/08-vowifi-ipv6-rollback.sh
+```
+
+Full root cause, exact commands, verification and troubleshooting: [`docs/VOWIFI-IPV6.md`](docs/VOWIFI-IPV6.md).
+
+> This exposes global IPv6 to LAN clients. The vendor IPv6 firewall stays enabled; only one prefix-scoped `ACCEPT` rule is added. Do not run it on an IPv4-only ISP.
+
+---
+
 ## Step 10 - Verification
 
 ```sh
@@ -573,6 +605,7 @@ Common issues:
 - If the test SSID is still visible, that node was not changed (no SSH access).
 - If Ethernet is slow but Wi-Fi is fast, test the client's Ethernet adapter first.
 - If DFS radar causes drops, switch to 80 MHz / channel 149.
+- If Wi-Fi Calling does not register, check the IPv6 ePDG path in [`docs/VOWIFI-IPV6.md`](docs/VOWIFI-IPV6.md).
 
 ---
 

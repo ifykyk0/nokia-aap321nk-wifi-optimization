@@ -140,6 +140,37 @@ You lose peak 160 MHz throughput but gain stability.
 
 ---
 
+## Wi-Fi Calling does not register
+
+**Symptom:** the phone connects to Wi-Fi, but Wi-Fi Calling is missing or fails to register. Other clients may also lack a global IPv6 address.
+
+**Cause:** the carrier ePDG is not reachable over IPv4, the LAN has no global IPv6 prefix, and/or Nokia's `FORWARD_IPV6_PREFIX` chain rejects LAN-to-WAN IPv6 with `icmp6-policy-fail`. A resolver without DNS64 also hides the IPv6 ePDG address.
+
+**Quick check:**
+
+```sh
+ip -6 addr show dev br-lan scope global
+ip6tables -S FORWARD_IPV6_PREFIX | head
+ip -6 neigh show proxy
+conntrack -L | grep -E 'dport=4500|proto=50'
+```
+
+**Fix:** follow [`VOWIFI-IPV6.md`](VOWIFI-IPV6.md), or run the installer:
+
+```sh
+sh scripts/07-vowifi-ipv6-setup.sh
+```
+
+**Rollback:**
+
+```sh
+sh scripts/08-vowifi-ipv6-rollback.sh
+```
+
+> Do not disable the IPv6 firewall or add broad `ACCEPT` rules. The fix adds one prefix-scoped rule and keeps the vendor `REJECT` in place.
+
+---
+
 ## Wi-Fi is fast, Ethernet is slow
 
 **Symptom:** ~80-100 Mbps over Wi-Fi, ~20-24 Mbps over Ethernet.

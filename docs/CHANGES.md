@@ -1,6 +1,6 @@
 # Changes: what was changed and why
 
-Applied on 2026-12-04 to an AAP321NK gateway + two mesh nodes. Every change is reversible; see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) and `scripts/99-rollback.sh`.
+Applied on 2026-12-04 to 2026-12-05 to an AAP321NK gateway + two mesh nodes. Every change is reversible; see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) and `scripts/99-rollback.sh`.
 
 > Values like `ath0`, `ath1`, `ath03`, `ath01`, `wifi0`, `wifi1` are examples from the test device. Confirm yours first.
 
@@ -17,6 +17,7 @@ Applied on 2026-12-04 to an AAP321NK gateway + two mesh nodes. Every change is r
 | 5 | Keep 5 GHz ch52 / 160 MHz | Gateway + nodes | None (no change) |
 | 6 | Keep main SSID and default Nokia SSID | All | None (no change) |
 | 7 | No SQM, no MU-MIMO, no TWT | All | None (intentional) |
+| 8 | Wi-Fi Calling over IPv6 (proxy NDP + DNS DNAT) | Gateway | Medium |
 
 ---
 
@@ -242,6 +243,51 @@ Bufferbloat was already A+ (idle 42 ms, loaded 41 ms). `nsshtb` was present with
 ### OFDMA
 
 Already enabled at the radio level by the driver. No per-VAP change needed.
+
+---
+
+## 8. Wi-Fi Calling (VoWiFi) over IPv6
+
+### Why
+
+The phone could associate to Wi-Fi but Wi-Fi Calling did not register. The
+carrier ePDG did not answer IKEv2 over IPv4, and the LAN had no global IPv6
+address. Nokia's `FORWARD_IPV6_PREFIX` chain also rejected every LAN-to-WAN
+global IPv6 packet with `icmp6-policy-fail`.
+
+The working path is IPv6 passthrough: advertise the WAN `/64` on the LAN,
+answer upstream NDP with proxy NDP, keep a `/128` return route per client, add
+one scoped `ACCEPT` rule to `FORWARD_IPV6_PREFIX`, and redirect client DNS to
+the router so it receives DNS64/NAT64 AAAA records.
+
+### Command
+
+```sh
+sh scripts/07-vowifi-ipv6-setup.sh
+```
+
+The installer is idempotent and starts a procd watchdog. It also hooks the
+rules into `/etc/firewall.user`, so a `fw3 reload` does not remove them.
+
+### Verify
+
+```sh
+ip6tables -S FORWARD_IPV6_PREFIX | head
+ip -6 neigh show proxy
+conntrack -L | grep -E 'dport=4500|proto=50'
+```
+
+Expected: the prefix `ACCEPT` rule is above the vendor `REJECT`, the phone's
+global address is in the proxy table, and the IPsec flow is `[ASSURED]`.
+
+### Rollback
+
+```sh
+sh scripts/08-vowifi-ipv6-rollback.sh
+```
+
+Full root cause, packet captures, commands and troubleshooting:
+[`VOWIFI-IPV6.md`](VOWIFI-IPV6.md).
 
 ---
 

@@ -1,0 +1,109 @@
+#!/bin/sh
+#
+# 08-vowifi-ipv6-rollback.sh - remove the VoWiFi IPv6-passthrough setup
+#
+# Usage (on the gateway, as root):
+#   sh 08-vowifi-ipv6-rollback.sh
+#
+# Removes:
+#   - the procd watchdog service and its rc.d links
+#   - the /etc/firewall.user hook
+#   - the prefix ACCEPT rule
+#   - the DNS DNAT rules
+#   - proxy-NDP entries and /128 return routes
+#   - the installed scripts and sysctl block
+#
+# Restores the original radvd behavior: no prefix, no default route.
+# Reboot afterwards to confirm the old state.
+
+set -eu
+
+[ "$(id -u)" = "0" ] || { echo "Run as root on the router." >&2; exit 1; }
+
+[ -f /etc/vowifi-ipv6.conf ] && . /etc/vowifi-ipv6.conf
+WAN_DEV="${WAN_DEV:-eth0}"
+LAN_DEV="${LAN_DEV:-br-lan}"
+
+echo "Stopping watchdog ..."
+/etc/init.d/vowifi-ipv6 stop 2>/dev/null || true
+/etc/init.d/vowifi-ipv6 disable 2>/dev/null || true
+for p in $(pgrep -f '/etc/vowifi-ipv6.sh' 2>/dev/null); do
+  kill "$p" 2>/dev/null || true
+done
+
+echo "Removing firewall.user hook ..."
+if [ -f /etc/firewall.user ]; then
+  sed -i '/^# VoWiFi IPv6 passthrough (dynamic prefix; idempotent)$/d' /etc/firewall.user 2>/dev/null || true
+  sed -i '/vowifi-ipv6-rules\.sh/d' /etc/firewall.user 2>/dev/null || true
+fi
+
+PREFIX=$(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
+  | awk '$1 ~ /^[23][0-9a-fA-F]*:/ && $1 ~ /\/64$/ {print $1; exit}')
+
+if [ -n "$PREFIX" ]; then
+  echo "Removing prefix ACCEPT rule for $PREFIX ..."
+  ip6tables -D FORWARD_IPV6_PREFIX -i "$LAN_DEV" -s "$PREFIX" -j ACCEPT 2>/dev/null || true
+fi
+
+LAN_IP=$(ip -4 addr show dev "$LAN_DEV" 2>/dev/null \
+  | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)
+
+if [ -n "$LAN_IP" ]; then
+  echo "Removing DNS DNAT rules ..."
+  for proto in tcp udp; do
+    iptables -t nat -D PREROUTING -i "$LAN_DEV" ! -d "$LAN_IP/32" \
+      -p "$proto" --dport 53 -j DNAT --to-destination "$LAN_IP" 2>/dev/null || true
+  done
+fi
+
+echo "Removing proxy NDP entries and /128 routes ..."
+ip -6 neigh show proxy dev "$WAN_DEV" 2>/dev/null | while read -r addr rest; do
+  case "$addr" in
+    fe80:*|fd*|fc*) continue ;;
+  esac
+  ip -6 neigh del proxy "$addr" dev "$WAN_DEV" 2>/dev/null || true
+  ip -6 route del "$addr/128" dev "$LAN_DEV" 2>/dev/null || true
+done
+
+echo "Restoring original radvd behavior ..."
+cat > /etc/radvd.conf <<EOF
+interface $LAN_DEV
+{
+    AdvSendAdvert on;
+    AdvManagedFlag off;
+    AdvOtherConfigFlag off;
+    AdvDefaultPreference low;
+    AdvDefaultLifetime 0;
+    MinRtrAdvInterval 200;
+    MaxRtrAdvInterval 600;
+};
+EOF
+if pidof ndk_radvd >/dev/null 2>&1; then
+  kill -HUP $(pidof ndk_radvd) 2>/dev/null || true
+fi
+
+echo "Removing sysctl block ..."
+if [ -f /etc/sysctl.conf ] && grep -q '^# VoWiFi IPv6 passthrough$' /etc/sysctl.conf 2>/dev/null; then
+  sed -i '/^# VoWiFi IPv6 passthrough$/d' /etc/sysctl.conf
+  sed -i '/^net\.ipv6\.conf\.all\.forwarding=1$/d' /etc/sysctl.conf
+  sed -i '/^net\.ipv6\.conf\.default\.forwarding=1$/d' /etc/sysctl.conf
+  sed -i '/^net\.ipv6\.conf\.eth0\.forwarding=1$/d' /etc/sysctl.conf
+  sed -i '/^net\.ipv6\.conf\.all\.proxy_ndp=1$/d' /etc/sysctl.conf
+  sed -i '/^net\.ipv6\.conf\.eth0\.proxy_ndp=1$/d' /etc/sysctl.conf
+fi
+
+sysctl -w net.ipv6.conf."$WAN_DEV".forwarding=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv6.conf."$WAN_DEV".proxy_ndp=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv6.conf.all.proxy_ndp=0 >/dev/null 2>&1 || true
+
+echo "Removing installed files ..."
+rm -f /etc/vowifi-ipv6-rules.sh
+rm -f /etc/vowifi-ipv6.sh
+rm -f /etc/init.d/vowifi-ipv6
+rm -f /etc/vowifi-ipv6.conf
+rm -f /etc/rc.d/K*vowifi-ipv6 /etc/rc.d/S*vowifi-ipv6
+rm -f /tmp/vowifi-ipv6.log
+
+echo
+echo "Rolled back. Reboot recommended."
+echo "Note: LAN clients will lose global IPv6 until radvd/forwarding is configured again."
