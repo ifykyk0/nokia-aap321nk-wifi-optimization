@@ -150,7 +150,8 @@ You lose peak 160 MHz throughput but gain stability.
 2. the LAN has no global IPv6 prefix, or the ISP rotated the prefix and clients kept old addresses;
 3. Nokia's `FORWARD_IPV6_PREFIX` chain rejects LAN-to-WAN IPv6 with `icmp6-policy-fail`;
 4. the resolver does not return DNS64/NAT64 AAAA records for the ePDG — Nokia rewrites the resolver files on every WAN event, which silently removes DNS64;
-5. a phone behind a mesh node has no proxy-NDP entry or `/128` return route, so the ePDG's replies are dropped upstream.
+5. a phone behind a mesh node has no proxy-NDP entry or `/128` return route, so the ePDG's replies are dropped upstream;
+6. the phone picks a **native-IPv6** ePDG that this ISP cannot route back — IKE gets replies but ESP never returns, so IMS registration cannot complete.
 
 **Quick check:**
 
@@ -162,7 +163,9 @@ ip -6 neigh show proxy
 ip -6 route show dev br-lan | grep '/128'
 nslookup -type=AAAA ipv4only.arpa 127.0.0.1
 nslookup -type=AAAA <EPDG_FQDN> 127.0.0.1
+nslookup -type=A    <EPDG_FQDN> 127.0.0.1
 conntrack -L -f ipv6 | grep -E 'dport=4500|proto=50'
+sed -n '/^# BEGIN vowifi-epdg$/,/^# END vowifi-epdg$/p' /etc/dnsmasq.ndk.conf
 tail -20 /tmp/vowifi-ipv6.log
 ```
 
@@ -175,6 +178,21 @@ ePDG, and a UDP 4500 flow without `[UNREPLIED]`.
 back to a non-DNS64 server (`cat /etc/dns_resolv_ipv4.conf`). The watchdog log
 should show `radvd updated prefix=...` and `resolver -> ... (DNS64)`. Re-run
 the installer if the watchdog is not enabled.
+
+**If `conntrack -L -f ipv6 | grep 'proto=50'` shows outbound ESP with 0 reply
+packets:** the phone is using a native-IPv6 ePDG that this ISP cannot route
+back. Pin the hostname to a working NAT64 address in
+`/etc/vowifi-ipv6.conf` (see `VOWIFI-IPV6.md` 6.8) and re-run the installer:
+
+```sh
+EPDG_OVERRIDES='070=64:ff9b::312c:befd;840=64:ff9b::312c:befd;855=64:ff9b::312c:befd;856=64:ff9b::312c:befd;861=64:ff9b::312c:befd;870=64:ff9b::312c:befd'
+```
+
+**After an ODU or gateway reboot the icon dies again:** the WAN prefix rotated
+and the phone cached the old ePDG answer. The router side self-heals; the
+phone needs one airplane-mode toggle to flush its DNS cache. Verify the
+persistent override block is present in `/etc/dnsmasq.ndk.conf` (it is read at
+boot) and that `/etc/rc.d/S99vowifi-ipv6` exists.
 
 **If the tunnel is `[ASSURED]` but the icon is still missing:** the IPsec path
 is fine; the carrier's IMS core is rejecting the registration. Check the

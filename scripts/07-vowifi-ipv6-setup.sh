@@ -69,10 +69,19 @@ else
 fi
 
 echo "Installing /etc/vowifi-ipv6.conf ..."
+# Preserve an existing ePDG override list unless the caller supplies one.
+if [ -z "${EPDG_OVERRIDES:-}" ] && [ -f /etc/vowifi-ipv6.conf ]; then
+  EPDG_OVERRIDES=$(. /etc/vowifi-ipv6.conf 2>/dev/null; printf '%s' "${EPDG_OVERRIDES:-}")
+fi
 cat > /etc/vowifi-ipv6.conf <<EOF
 # Interfaces used by the VoWiFi IPv6-passthrough helper.
 WAN_DEV=$WAN_DEV
 LAN_DEV=$LAN_DEV
+# Optional: pin carrier ePDG hostnames to a reachable IPv6/NAT64 address.
+# Format: "mnc=ipv6[;mnc=ipv6...]"; MCC defaults to EPDG_MCC (405 = India).
+# Example: EPDG_OVERRIDES="070=64:ff9b::312c:befd"
+EPDG_OVERRIDES='${EPDG_OVERRIDES:-}'
+EPDG_MCC='${EPDG_MCC:-405}'
 EOF
 
 echo "Installing /etc/vowifi-ipv6-rules.sh ..."
@@ -403,6 +412,84 @@ if [ -n "$DNS64_UPSTREAM" ]; then
   if [ "$DNS_CHANGED" -eq 1 ]; then
     /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
     log "resolver -> $DNS64_UPSTREAM (DNS64)"
+  fi
+fi
+
+# --- 8. Optional ePDG AAAA override -------------------------------------
+# Some carriers publish a native-IPv6 ePDG that is only reachable from their
+# own mobile network, while a NAT64 ePDG works from fixed broadband. If the
+# phone picks the native address, the IPsec IKE exchange succeeds but ESP
+# never returns, so IMS registration fails and the Wi-Fi Calling icon never
+# appears. Pin the hostname to the working NAT64 address instead.
+#
+# Configure in /etc/vowifi-ipv6.conf:
+#   EPDG_OVERRIDES="070=64:ff9b::312c:befd"
+# The override is written to dnsmasq's conf-dir and to a managed block in
+# /etc/dnsmasq.ndk.conf (persistent, so it is active immediately after a
+# reboot, before the watchdog starts). dnsmasq is restarted only when the
+# content changes. The block is removed when EPDG_OVERRIDES is empty.
+EPDG_MCC="${EPDG_MCC:-405}"
+EPDG_DIR=/tmp/dnsmasq.ndk.d
+EPDG_FILE="$EPDG_DIR/zz-vowifi-epdg.conf"
+EPDG_PERSIST=/etc/dnsmasq.ndk.conf
+EPDG_CHANGED=0
+EPDG_LINES=""
+if [ -n "${EPDG_OVERRIDES:-}" ]; then
+  OLDIFS=$IFS
+  IFS=';'
+  for pair in $EPDG_OVERRIDES; do
+    mnc=${pair%%=*}
+    addr=${pair#*=}
+    [ -n "$mnc" ] && [ -n "$addr" ] || continue
+    case "$mnc" in *[!0-9]*) continue ;; esac
+    EPDG_LINES="${EPDG_LINES}address=/epdg.epc.mnc${mnc}.mcc${EPDG_MCC}.pub.3gppnetwork.org/${addr}
+"
+  done
+  IFS=$OLDIFS
+fi
+if [ -n "$EPDG_LINES" ] && [ -d /var/etc ]; then
+  mkdir -p "$EPDG_DIR" 2>/dev/null || true
+  TMPE="$EPDG_FILE.$$"
+  printf '%s' "$EPDG_LINES" > "$TMPE"
+  if ! cmp -s "$TMPE" "$EPDG_FILE" 2>/dev/null; then
+    mv -f "$TMPE" "$EPDG_FILE" 2>/dev/null || rm -f "$TMPE"
+    EPDG_CHANGED=1
+  else
+    rm -f "$TMPE"
+  fi
+  if [ -f "$EPDG_PERSIST" ]; then
+    PERSIST_TMP="$EPDG_PERSIST.$$"
+    awk '
+      /^# BEGIN vowifi-epdg$/ { skip = 1; next }
+      /^# END vowifi-epdg$/ { skip = 0; next }
+      !skip { print }
+    ' "$EPDG_PERSIST" > "$PERSIST_TMP"
+    printf '# BEGIN vowifi-epdg\n%s# END vowifi-epdg\n' "$EPDG_LINES" >> "$PERSIST_TMP"
+    if ! cmp -s "$PERSIST_TMP" "$EPDG_PERSIST" 2>/dev/null; then
+      cp -f "$EPDG_PERSIST" "$EPDG_PERSIST.bak" 2>/dev/null || true
+      mv -f "$PERSIST_TMP" "$EPDG_PERSIST" 2>/dev/null || rm -f "$PERSIST_TMP"
+      EPDG_CHANGED=1
+    else
+      rm -f "$PERSIST_TMP"
+    fi
+  fi
+fi
+if [ "$EPDG_CHANGED" -eq 1 ]; then
+  /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+  log "ePDG override installed ($EPDG_OVERRIDES)"
+elif [ -z "${EPDG_OVERRIDES:-}" ]; then
+  EPDG_REMOVED=0
+  if [ -f "$EPDG_FILE" ]; then
+    rm -f "$EPDG_FILE"
+    EPDG_REMOVED=1
+  fi
+  if [ -f "$EPDG_PERSIST" ] && grep -q '^# BEGIN vowifi-epdg$' "$EPDG_PERSIST" 2>/dev/null; then
+    sed -i '/^# BEGIN vowifi-epdg$/,/^# END vowifi-epdg$/d' "$EPDG_PERSIST" 2>/dev/null || true
+    EPDG_REMOVED=1
+  fi
+  if [ "$EPDG_REMOVED" -eq 1 ]; then
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+    log "ePDG override removed (EPDG_OVERRIDES empty)"
   fi
 fi
 

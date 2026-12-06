@@ -10,6 +10,7 @@
 #   - the /etc/firewall.user hook
 #   - the prefix ACCEPT rule
 #   - the DNS DNAT rules
+#   - the ePDG AAAA override (dnsmasq conf-dir file)
 #   - proxy-NDP entries and /128 return routes
 #   - the installed scripts and sysctl block
 #
@@ -111,6 +112,20 @@ if [ -d /etc/vowifi-ipv6.dns.bak ]; then
   done
   /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
   rm -rf /etc/vowifi-ipv6.dns.bak
+fi
+
+echo "Removing ePDG AAAA override ..."
+EPDG_REMOVED=0
+if [ -f /tmp/dnsmasq.ndk.d/zz-vowifi-epdg.conf ]; then
+  rm -f /tmp/dnsmasq.ndk.d/zz-vowifi-epdg.conf
+  EPDG_REMOVED=1
+fi
+if [ -f /etc/dnsmasq.ndk.conf ] && grep -q '^# BEGIN vowifi-epdg$' /etc/dnsmasq.ndk.conf 2>/dev/null; then
+  sed -i '/^# BEGIN vowifi-epdg$/,/^# END vowifi-epdg$/d' /etc/dnsmasq.ndk.conf 2>/dev/null || true
+  EPDG_REMOVED=1
+fi
+if [ "$EPDG_REMOVED" -eq 1 ]; then
+  /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 fi
 
 echo "Removing installed files ..."

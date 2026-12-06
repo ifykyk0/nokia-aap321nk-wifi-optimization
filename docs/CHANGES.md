@@ -511,6 +511,105 @@ DNS-based ad blocking currently share the same resolver.
 
 ---
 
+## 11. Reboot-proof VoWiFi: ePDG AAAA override and persistence
+
+### Why the icon came back after a reboot
+
+After the ISP outdoor unit (ODU) was rebooted, the WAN `/64` rotated again
+(`2409:40e4:2050:4253` -> `2409:40e5:11b2:b626`) and the icon disappeared.
+Three things were true at the same time:
+
+1. The phone's home ePDG (`epdg.epc.mnc070.mcc405...`) resolves to a
+   **native-IPv6** address (`2402:3a80:1060::3/4`). From this ISP the IKE
+   exchange gets replies but **ESP never comes back**, so the tunnel cannot
+   carry IMS traffic.
+2. The upstream CPE's DNS64 started returning **SERVFAIL** for the
+   fallback ePDGs (`mnc840/855/856`). Without an AAAA the phone falls back to
+   the dead IPv4 ePDG.
+3. The phone kept its old DNS answers, so it kept dialling IPv4 even after
+   the router was healthy again.
+
+The router side was already self-healing (prefix, proxy NDP, DNS64), but it
+could not change which address the phone dialled.
+
+### The fix: pin the ePDG hostname to a working NAT64 address
+
+The NAT64 ePDG (`64:ff9b::312c:befd`, i.e. `49.44.190.253`) works over IPv6.
+Pin every Jio ePDG hostname the phone may use to that address with a
+`dnsmasq` `address=` record. This also suppresses the dead IPv4 `A` record,
+so the phone cannot fall back to IPv4.
+
+Configure it once in `/etc/vowifi-ipv6.conf`:
+
+```sh
+EPDG_OVERRIDES='070=64:ff9b::312c:befd;840=64:ff9b::312c:befd;855=64:ff9b::312c:befd;856=64:ff9b::312c:befd;861=64:ff9b::312c:befd;870=64:ff9b::312c:befd'
+EPDG_MCC='405'
+```
+
+Then re-run the installer:
+
+```sh
+sh scripts/07-vowifi-ipv6-setup.sh
+```
+
+`scripts/07` writes the override to two places:
+
+- `/tmp/dnsmasq.ndk.d/zz-vowifi-epdg.conf` — active immediately;
+- a managed `# BEGIN vowifi-epdg` block in `/etc/dnsmasq.ndk.conf` — persistent,
+  so it is read by `dnsmasq` at boot **before** the watchdog starts.
+
+The watchdog re-asserts both every 5 s, so a vendor rewrite of the config
+does not stick. `dnsmasq` is restarted only when the content changes.
+
+### Verify
+
+```sh
+# every hostname the phone may use returns the NAT64 address
+for m in 070 840 855 856 861 870; do
+  nslookup -type=AAAA epdg.epc.mnc$m.mcc405.pub.3gppnetwork.org 127.0.0.1
+done
+
+# the A record is gone (phone cannot fall back to IPv4)
+nslookup -type=A epdg.epc.mnc070.mcc405.pub.3gppnetwork.org 127.0.0.1
+
+# persistent block is present
+sed -n '/^# BEGIN vowifi-epdg$/,/^# END vowifi-epdg$/p' /etc/dnsmasq.ndk.conf
+
+# tunnel is real
+conntrack -L -f ipv6 | grep 'dport=4500'
+```
+
+After a phone airplane-mode toggle the tunnel should show `[ASSURED]` on the
+UDP 4500 flow and the Wi-Fi Calling icon should appear.
+
+### Reboot persistence checklist
+
+| Piece | Where | Survives gateway reboot |
+|---|---|---|
+| Watchdog service | `/etc/init.d/vowifi-ipv6`, `/etc/rc.d/S99vowifi-ipv6` | yes (procd) |
+| Interfaces + ePDG list | `/etc/vowifi-ipv6.conf` | yes |
+| ePDG override | `/etc/dnsmasq.ndk.conf` managed block | yes (read at dnsmasq start) |
+| ePDG override (fast path) | `/tmp/dnsmasq.ndk.d/zz-vowifi-epdg.conf` | recreated by watchdog |
+| Resolver (DNS64) | `/etc/dns_resolv_ipv4*.conf`, `/etc/resolv.conf`, secure-DNS files | re-asserted by watchdog |
+| radvd prefix | `/etc/radvd.conf` | rewritten by watchdog |
+| Firewall prefix rule | `FORWARD_IPV6_PREFIX` via `/etc/firewall.user` | re-added on `fw3 reload` |
+| sysctls | `/etc/sysctl.conf` | yes |
+
+An **ODU reboot** only rotates the prefix; the watchdog follows it within a
+few seconds. A **gateway reboot** wipes `/tmp`, but the persistent
+`dnsmasq` block and the procd service restore everything automatically.
+
+### Rollback
+
+```sh
+sh scripts/08-vowifi-ipv6-rollback.sh
+```
+
+The rollback removes the managed block from `/etc/dnsmasq.ndk.conf`, deletes
+the conf-dir file, restores the resolver backups and restarts `dnsmasq`.
+
+---
+
 ## Net effect
 
 - 2.4 GHz: ch1 -> ch11

@@ -359,7 +359,9 @@ The watchdog:
 - prunes proxy entries from an old prefix;
 - re-adds the DNS DNAT rules if a firewall reload removed them;
 - re-asserts the upstream DNS64 resolver if Nokia rewrote the resolver files
-  on a WAN event.
+  on a WAN event;
+- re-asserts the ePDG AAAA override (see 6.8) if the vendor rewrote
+  `dnsmasq`'s config.
 
 The rules script is safe to run from several places (boot, `firewall.user`,
 the watchdog, a manual setup). It takes an atomic `mkdir` lock on
@@ -379,6 +381,50 @@ ps w | grep vowifi-ipv6 | grep -v grep
 ls -l /etc/rc.d/*vowifi*
 tail -20 /tmp/vowifi-ipv6.log
 ```
+
+### 6.8 Pin the ePDG to a working NAT64 address
+
+Some carriers publish a **native-IPv6** ePDG that is only reachable from their
+own mobile network. From fixed broadband the IKE exchange may get replies but
+**ESP never comes back**, so the tunnel cannot carry IMS traffic and the icon
+never appears. The carrier's **NAT64** ePDG often works on the same ISP.
+
+Check what the phone's hostname resolves to:
+
+```sh
+# the phone's home ePDG (from the DNS query capture) and the fallbacks
+for m in 070 840 855 856 861 870; do
+  echo "mnc$m A   : $(nslookup -type=A epdg.epc.mnc$m.mcc405.pub.3gppnetwork.org 127.0.0.1 2>/dev/null | awk '/^Address: /{print $2}' | tr '\n' ' ')"
+  echo "mnc$m AAAA: $(nslookup -type=AAAA epdg.epc.mnc$m.mcc405.pub.3gppnetwork.org 127.0.0.1 2>/dev/null | awk '/^Address: /{print $2}' | tr '\n' ' ')"
+done
+```
+
+If a hostname resolves to a native `2402:...`/`2409:...` address (not
+`64:ff9b::...`) and ESP does not return, pin it to a NAT64 address that does
+work. Configure it in `/etc/vowifi-ipv6.conf`:
+
+```sh
+EPDG_OVERRIDES='070=64:ff9b::312c:befd;840=64:ff9b::312c:befd;855=64:ff9b::312c:befd;856=64:ff9b::312c:befd;861=64:ff9b::312c:befd;870=64:ff9b::312c:befd'
+EPDG_MCC='405'
+```
+
+Then re-run the installer. It writes:
+
+- `/tmp/dnsmasq.ndk.d/zz-vowifi-epdg.conf` (active immediately);
+- a managed `# BEGIN vowifi-epdg` block in `/etc/dnsmasq.ndk.conf` (persistent,
+  read by `dnsmasq` at boot before the watchdog runs).
+
+`address=/<fqdn>/<ipv6>` also suppresses the `A` record, so the phone cannot
+fall back to the dead IPv4 ePDG. Verify:
+
+```sh
+nslookup -type=AAAA epdg.epc.mnc070.mcc405.pub.3gppnetwork.org 127.0.0.1
+nslookup -type=A    epdg.epc.mnc070.mcc405.pub.3gppnetwork.org 127.0.0.1  # empty
+sed -n '/^# BEGIN vowifi-epdg$/,/^# END vowifi-epdg$/p' /etc/dnsmasq.ndk.conf
+```
+
+> Replace `64:ff9b::312c:befd` with the NAT64 address that actually works on
+> your ISP. It is carrier- and ISP-specific.
 
 ---
 
@@ -457,6 +503,9 @@ missing.
   if a package or vendor script flushes it later.
 - The WAN prefix is detected at runtime. If the ISP changes it, radvd is
   rewritten and old proxy/`/128` entries are pruned.
+- The ePDG AAAA override lives in `/etc/dnsmasq.ndk.conf` (persistent), so it
+  is active immediately after a gateway reboot; the `/tmp` copy is recreated
+  by the watchdog.
 - `fw3 reload` briefly drops IPv6 forwarding. The IPsec tunnel usually
   re-establishes on its own within a few seconds.
 
@@ -525,6 +574,11 @@ kill -HUP $(pidof ndk_radvd)
 # 7. Remove the installed files
 rm -f /etc/vowifi-ipv6-rules.sh /etc/vowifi-ipv6.sh /etc/init.d/vowifi-ipv6
 
+# 7b. Remove the ePDG AAAA override
+rm -f /tmp/dnsmasq.ndk.d/zz-vowifi-epdg.conf
+sed -i '/^# BEGIN vowifi-epdg$/,/^# END vowifi-epdg$/d' /etc/dnsmasq.ndk.conf 2>/dev/null || true
+/etc/init.d/dnsmasq restart
+
 # 8. Restore the resolver files if the watchdog changed them
 if [ -d /etc/vowifi-ipv6.dns.bak ]; then
   for f in dns_resolv_ipv4.conf dns_resolv_ipv4_hsi.conf \
@@ -559,7 +613,9 @@ Reboot afterwards to confirm that the old behavior is fully restored.
 | Works until `fw3 reload` | firewall.user hook missing | `tail -6 /etc/firewall.user` |
 | Prefix changed, clients broken | old proxy/route still present | `tail -20 /tmp/vowifi-ipv6.log` |
 | ePDG has no AAAA after a WAN event | Nokia rewrote the resolver files; DNS64 lost | `cat /etc/dns_resolv_ipv4.conf`, `nslookup -type=AAAA ipv4only.arpa 127.0.0.1`, `tail /tmp/vowifi-ipv6.log` |
-| Phone keeps trying IPv4 ePDG | no DNS64 AAAA for the ePDG | same checks as above; the log should show `resolver -> <UPSTREAM_DNS> (DNS64)` |
+| Phone keeps trying IPv4 ePDG | no DNS64 AAAA for the ePDG, or upstream DNS64 returns SERVFAIL | same checks as above; the log should show `resolver -> <UPSTREAM_DNS> (DNS64)` |
+| IKE replies but ESP never returns | phone picked a native-IPv6 ePDG that this ISP cannot route back | `conntrack -L -f ipv6 \| grep 'proto=50'` shows outbound ESP with 0 reply; pin the hostname to a working NAT64 address (6.8) |
+| Icon works, then dies after an ODU/gateway reboot | prefix rotated and the phone cached the old ePDG answer | `nslookup -type=AAAA <EPDG_FQDN> 127.0.0.1`, `sed -n '/BEGIN vowifi-epdg/,/END vowifi-epdg/p' /etc/dnsmasq.ndk.conf`; toggle airplane mode to flush the phone cache |
 | Tunnel `[ASSURED]` but no Wi-Fi Calling icon | carrier IMS registration rejected | check the phone's Wi-Fi Calling setting, carrier provisioning and the ePDG hostname the phone resolves; the IPsec tunnel itself is up |
 
 Useful logs:
