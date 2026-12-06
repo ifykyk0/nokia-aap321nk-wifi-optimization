@@ -171,6 +171,101 @@ sh scripts/08-vowifi-ipv6-rollback.sh
 
 ---
 
+## Internet feels laggy after the VoWiFi work (slow page load, buffering, high ping)
+
+**Symptom:** after applying and then rolling back the VoWiFi IPv6 setup, every
+client feels slow: pages take long to start, video buffers, ping looks high.
+A speed test still shows a healthy WAN.
+
+**What to check (read-only):**
+
+```sh
+# 1. Is the WAN actually healthy?
+ping -c 20 8.8.8.8
+ping -c 10 1.1.1.1
+
+# 2. Is DNS slow or uncached?
+grep -E 'cache-size' /var/etc/dnsmasq.conf.ndk
+grep -E 'cachesize' /etc/config/dhcp
+time nslookup example.com 127.0.0.1
+time nslookup example.com 127.0.0.1   # second run should be ~0.00s
+
+# 3. Did the Wi-Fi tuning survive a reboot?
+uci show wireless.wifi0 | grep -E 'channel|htmode'
+uci show wireless.wifi1 | grep -E 'channel|htmode'
+uci show wireless.ath03 | grep -E 'ssid|disabled'
+iw dev ath0 info | grep -E 'channel|width'
+iw dev ath1 info | grep -E 'channel|width'
+```
+
+**Root causes seen in this environment:**
+
+1. **DNS cache disabled.** Nokia ships `option cachesize '0'`, so every lookup
+   goes to the upstream resolver. With Secure DNS (AdGuard, `94.140.14.14`)
+   at ~105 ms RTT, a page with 20 new domains spends ~2 s in DNS alone.
+2. **Wi-Fi tuning drifted after a reboot.** `/etc/config/wireless` was
+   regenerated at boot and came back with 2.4 GHz on ch6 (instead of ch11),
+   `SYNCTEST` enabled, and 5 GHz saved as `HT80` (live was still 160 MHz).
+   A reboot would have dropped 5 GHz to 80 MHz.
+3. **Idle-phone ping is not the problem.** Pinging an idle phone from the
+   router shows 60-120 ms because of Wi-Fi power save (`dtim_period=1`,
+   `bintval=100`). It is not packet loss. Check `tx_xretry` instead: if it is
+   not growing, the radio is clean.
+
+**Fix 1 - enable the DNS cache (persistent):**
+
+```sh
+uci set dhcp.ndk.cachesize='1000'
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+grep cache-size /var/etc/dnsmasq.conf.ndk    # cache-size=1000
+time nslookup example.com 127.0.0.1          # first ~0.1 s
+time nslookup example.com 127.0.0.1          # second ~0.01 s
+```
+
+Rollback:
+
+```sh
+uci set dhcp.ndk.cachesize='0'
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+```
+
+**Fix 2 - re-apply the saved Wi-Fi config (no radio reload):**
+
+```sh
+uci set wireless.wifi0.channel='11'
+uci set wireless.wifi0.default_channel='11/20'
+uci set wireless.wifi0.previous_channel='11/20'
+uci set wireless.wifi0.htmode='HT20'
+uci set wireless.wifi1.htmode='HT160'
+uci set wireless.wifi1.channel='52'
+uci set wireless.wifi1.default_channel='52/160'
+uci set wireless.wifi1.previous_channel='52/160'
+uci set wireless.ath03.disabled='1'
+uci commit wireless
+
+# disable the live test BSS without dropping the 5 GHz backhaul
+hostapd_cli -p /var/run/hostapd-wifi0 -i ath03 disable
+hostapd_cli -p /var/run/hostapd-wifi0 -i ath03 status   # state=DISABLED
+```
+
+The saved 2.4 GHz channel only takes effect on the next `wifi reload` or
+reboot. Do **not** run `wifi reload` over the wireless backhaul unless you
+have a second path to the gateway.
+
+**If it is still slow:**
+
+- Check the client RSSI. `-74 dBm` on 160 MHz is usable but weak; move the
+  client or node closer, or fall back to 80 MHz.
+- Check the backhaul: `wlanconfig ath15 list` and `iw dev ath16 link` on the
+  node. A two-hop chain halves the airtime. Ethernet backhaul is the real fix.
+- Check `conntrack -L | grep -E 'dport=(500|4500)'`. An `UNREPLIED` IKE flow
+  means a phone is retrying a dead IPv4 ePDG. Toggle Wi-Fi Calling or reboot
+  the phone to clear it.
+
+---
+
 ## Wi-Fi is fast, Ethernet is slow
 
 **Symptom:** ~80-100 Mbps over Wi-Fi, ~20-24 Mbps over Ethernet.

@@ -18,6 +18,8 @@ Applied on 2026-12-04 to 2026-12-05 to an AAP321NK gateway + two mesh nodes. Eve
 | 6 | Keep main SSID and default Nokia SSID | All | None (no change) |
 | 7 | No SQM, no MU-MIMO, no TWT | All | None (intentional) |
 | 8 | Wi-Fi Calling over IPv6 (proxy NDP + DNS DNAT) | Gateway | Medium |
+| 9 | Enable DNS cache (`cachesize 0 -> 1000`) | Gateway `dhcp` | Low |
+| 10 | Re-apply saved Wi-Fi config + disable test SSID | Gateway `wireless` | Low |
 
 ---
 
@@ -288,6 +290,110 @@ sh scripts/08-vowifi-ipv6-rollback.sh
 
 Full root cause, packet captures, commands and troubleshooting:
 [`VOWIFI-IPV6.md`](VOWIFI-IPV6.md).
+
+---
+
+## 9. Post-rollback lag fixes: DNS cache and Wi-Fi config drift
+
+### Why
+
+After the VoWiFi IPv6 setup was applied and then rolled back, every client felt
+laggy: slow page start, video buffering and high ping, while a speed test still
+showed a healthy WAN. Two independent problems were found.
+
+1. **DNS cache was disabled.** Nokia ships `option cachesize '0'`, so every
+   lookup was forwarded upstream. Secure DNS (AdGuard `94.140.14.14` /
+   `94.140.15.15`) measured ~105 ms RTT. A page that resolves 20 new domains
+   spent ~2 s in DNS alone before the first byte.
+2. **The Wi-Fi tuning had drifted after a reboot.** `/etc/config/wireless` was
+   regenerated at boot and came back with 2.4 GHz on ch6 (instead of ch11),
+   the `SYNCTEST` test SSID enabled, and 5 GHz saved as `HT80` (the live radio
+   was still 160 MHz, so a reboot would have halved the channel width).
+
+Neither problem came from leftover VoWiFi scripts, routes or firewall rules:
+those were verified gone.
+
+### Command 1 - enable the DNS cache (persistent)
+
+```sh
+uci set dhcp.ndk.cachesize='1000'
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+```
+
+### Verify 1
+
+```sh
+grep cache-size /var/etc/dnsmasq.conf.ndk        # cache-size=1000
+time nslookup example.com 127.0.0.1              # first ~0.10 s
+time nslookup example.com 127.0.0.1              # second ~0.01 s
+```
+
+Measured here: uncached ~0.09-0.13 s, cached ~0.01 s.
+
+### Rollback 1
+
+```sh
+uci set dhcp.ndk.cachesize='0'
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+```
+
+### Command 2 - re-apply the saved Wi-Fi config without a radio reload
+
+```sh
+uci set wireless.wifi0.channel='11'
+uci set wireless.wifi0.default_channel='11/20'
+uci set wireless.wifi0.previous_channel='11/20'
+uci set wireless.wifi0.htmode='HT20'
+uci set wireless.wifi1.htmode='HT160'
+uci set wireless.wifi1.channel='52'
+uci set wireless.wifi1.default_channel='52/160'
+uci set wireless.wifi1.previous_channel='52/160'
+uci set wireless.ath03.disabled='1'
+uci commit wireless
+
+# disable the live test BSS without dropping the 5 GHz backhaul
+hostapd_cli -p /var/run/hostapd-wifi0 -i ath03 disable
+```
+
+### Verify 2
+
+```sh
+uci show wireless.wifi0 | grep -E 'channel|htmode'   # channel=11, HT20
+uci show wireless.wifi1 | grep -E 'channel|htmode'   # channel=52, HT160
+uci show wireless.ath03 | grep disabled              # disabled=1
+hostapd_cli -p /var/run/hostapd-wifi0 -i ath03 status  # state=DISABLED
+iw dev ath0 info | grep channel                       # still ch6 until reload
+```
+
+The saved 2.4 GHz channel only applies on the next `wifi reload` or reboot.
+Do **not** run `wifi reload` over the wireless backhaul without a second path
+to the gateway.
+
+### Rollback 2
+
+```sh
+uci set wireless.wifi0.channel='6'
+uci set wireless.wifi0.default_channel='6/20'
+uci set wireless.wifi0.previous_channel='6/20'
+uci set wireless.wifi1.htmode='HT80'
+uci set wireless.wifi1.default_channel='40/80'
+uci set wireless.wifi1.previous_channel='52/80'
+uci set wireless.ath03.disabled='0'
+uci commit wireless
+hostapd_cli -p /var/run/hostapd-wifi0 -i ath03 enable
+```
+
+### What this does not fix
+
+- **Weak 5 GHz clients.** A tablet at -74 dBm on 160 MHz is usable but slow.
+  Move the client or node closer, or fall back to 80 MHz (`ch149/HT80`).
+- **Two-hop wireless backhaul.** Gateway -> node A -> node B halves airtime.
+  Ethernet backhaul is the real fix.
+- **Stale Wi-Fi Calling IKE retries.** A phone retrying a dead IPv4 ePDG shows
+  as `UNREPLIED` in `conntrack -L | grep 'dport=500'`. Toggle Wi-Fi Calling or
+  reboot the phone to clear it.
 
 ---
 

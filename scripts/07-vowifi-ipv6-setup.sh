@@ -37,8 +37,17 @@ if [ ! -x /sbin/ndk_radvd ] && ! pidof ndk_radvd >/dev/null 2>&1; then
   echo "Warning: ndk_radvd not found. Router advertisements will not work." >&2
 fi
 
-PREFIX=$(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
-  | awk '$1 ~ /^[23][0-9a-fA-F]*:/ && $1 ~ /\/64$/ {print $1; exit}')
+# Prefer the prefix of the address the kernel actually uses for egress.
+# This avoids picking a stale /64 when two prefixes are briefly present on
+# the WAN interface during a DHCPv6-PD rotation.
+SRC6=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null \
+  | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+if [ -n "$SRC6" ]; then
+  PREFIX=$(echo "$SRC6" | cut -d: -f1-4)::/64
+else
+  PREFIX=$(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
+    | awk '$1 ~ /^[23][0-9a-fA-F]*:/ && $1 ~ /\/64$/ {print $1; exit}')
+fi
 if [ -z "$PREFIX" ]; then
   echo "Warning: no global /64 on $WAN_DEV yet." >&2
   echo "The watchdog will apply prefix rules when IPv6 appears." >&2
@@ -95,10 +104,18 @@ do
 done
 
 # --- 2. Detect the upstream global /64 ----------------------------------
+# Use the address the kernel selects for egress so a stale /64 that is
+# briefly still present on the WAN interface cannot be mistaken for current.
 PREFIX=""
 for i in 1 2 3 4 5; do
-  PREFIX=$(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
-    | awk '$1 ~ /^[23][0-9a-fA-F]*:/ && $1 ~ /\/64$/ {print $1; exit}')
+  SRC6=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null \
+    | awk '{for (j = 1; j <= NF; j++) if ($j == "src") { print $(j + 1); exit }}')
+  if [ -n "$SRC6" ]; then
+    PREFIX=$(echo "$SRC6" | cut -d: -f1-4)::/64
+  else
+    PREFIX=$(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
+      | awk '$1 ~ /^[23][0-9a-fA-F]*:/ && $1 ~ /\/64$/ {print $1; exit}')
+  fi
   [ -n "$PREFIX" ] && break
   sleep 1
 done
@@ -107,6 +124,32 @@ NET=""
 if [ -n "$PREFIX" ]; then
   NET="${PREFIX%/64}"
   NET="${NET%::}"
+fi
+
+# Keep a short history of delegated prefixes. When the ISP rotates the
+# prefix, clients keep the old (now unroutable) address for a while and may
+# pick it as the source for new connections, silently breaking them. We
+# re-advertise recent-but-stale prefixes with preferred lifetime 0 so RFC
+# 6724 source selection stops using them.
+PREFIX_STATE="/etc/vowifi-ipv6.prefixes"
+PREFIX_RETENTION=172800   # 2 days
+NOW=$(date +%s)
+if [ -n "$PREFIX" ]; then
+  TMPP="$PREFIX_STATE.$$"
+  if [ -f "$PREFIX_STATE" ]; then
+    awk -v p="$PREFIX" -v now="$NOW" -v keep="$PREFIX_RETENTION" '
+      BEGIN { found = 0 }
+      {
+        if ($1 == p) { print p, now; found = 1; next }
+        if (NF >= 2) { if (now - $2 <= keep) print $1, $2 }
+        else if (NF == 1) print $1, now
+      }
+      END { if (!found) print p, now }
+    ' "$PREFIX_STATE" > "$TMPP"
+  else
+    echo "$PREFIX $NOW" > "$TMPP"
+  fi
+  mv -f "$TMPP" "$PREFIX_STATE" 2>/dev/null || rm -f "$TMPP"
 fi
 
 # --- 3. Allow LAN global IPv6 through Nokia prefix policy chain ---------
@@ -154,6 +197,25 @@ TMP="/etc/radvd.conf.vowifi.$$"
     echo "        AdvValidLifetime 86400;"
     echo "        AdvPreferredLifetime 14400;"
     echo "    };"
+    # Deprecate recently-seen older prefixes so clients stop sourcing from
+    # addresses the ISP no longer routes (preferred lifetime 0 = deprecated).
+    if [ -f "$PREFIX_STATE" ]; then
+      while read -r OP OTS; do
+        [ -n "$OP" ] || continue
+        [ "$OP" = "$PREFIX" ] && continue
+        [ -n "$OTS" ] || OTS=0
+        [ $((NOW - OTS)) -gt "$PREFIX_RETENTION" ] && continue
+        echo ""
+        echo "    prefix $OP"
+        echo "    {"
+        echo "        AdvOnLink on;"
+        echo "        AdvAutonomous on;"
+        echo "        AdvRouterAddr off;"
+        echo "        AdvValidLifetime 86400;"
+        echo "        AdvPreferredLifetime 0;"
+        echo "    };"
+      done < "$PREFIX_STATE"
+    fi
   fi
   echo ""
   echo "    RDNSS $RDNSS"
@@ -200,6 +262,14 @@ if [ -n "$NET" ]; then
       log "pruned stale proxy $addr"
       ;;
     esac
+  done
+
+  # prune orphan /128 return routes (host routes print without the /128)
+  ip -6 route show dev "$LAN_DEV" 2>/dev/null | while read -r rt rest; do
+    case "$rt" in */*) continue ;; esac
+    case "$rt" in ${NET}:*) continue ;; esac
+    ip -6 route del "$rt" dev "$LAN_DEV" 2>/dev/null \
+      && log "pruned stale route $rt"
   done
 fi
 
