@@ -404,9 +404,19 @@ If a hostname resolves to a native `2402:...`/`2409:...` address (not
 work. Configure it in `/etc/vowifi-ipv6.conf`:
 
 ```sh
-EPDG_OVERRIDES='070=64:ff9b::312c:befd;840=64:ff9b::312c:befd;855=64:ff9b::312c:befd;856=64:ff9b::312c:befd;861=64:ff9b::312c:befd;870=64:ff9b::312c:befd'
+EPDG_OVERRIDES='070=64:ff9b::312c:befd;840=64:ff9b::312c:befd;855=64:ff9b::312c:befd;856=64:ff9b::312c:befd;861=64:ff9b::312c:befd;870=64:ff9b::312c:befd;404:020=64:ff9b::cb58:554;404:046=64:ff9b::cb58:458;405:751=64:ff9b::cb58:458'
 EPDG_MCC='405'
 ```
+
+The key format is `mnc=addr` (uses `EPDG_MCC`) or `mcc:mnc=addr` for a
+different MCC. In India, Jio is `mcc405` and Vi is mostly `mcc404`.
+
+Vi (Vodafone Idea) has the same native-IPv6 problem: its ePDG names publish
+`2402:3a80:1060::/...` AAAA records, and its IPv4 (`203.88.x.x`) does not
+answer either. The NAT64 form of Vi's own IPv4 does work, for example
+`64:ff9b::cb58:551` (`203.88.5.81`), `64:ff9b::cb58:554` (`203.88.5.84`) and
+`64:ff9b::cb58:458` (`203.88.4.88`). Never point one carrier's hostname at
+another carrier's ePDG: IMS authentication is bound to the SIM's IMSI.
 
 Then re-run the installer. It writes:
 
@@ -737,6 +747,20 @@ Calling benefits:
   client addresses from `conntrack`, not from a fixed MAC list.
 - If a phone shows "Wi-Fi Calling" but calls fail, check the carrier/IMS side;
   an `[ASSURED]` ESP flow means the network path is fine.
+
+If Android or a tablet never registers, first check whether it even sends an
+ePDG query:
+
+```sh
+tcpdump -i br-lan -n 'udp port 53 or udp port 500 or udp port 4500'
+```
+
+Toggle Wi-Fi Calling off/on while it runs. No DNS query for
+`epdg.epc.mnc<mnc>.mcc<mcc>.pub.3gppnetwork.org` means the phone's IMS stack is
+not starting discovery. That is a device/SIM issue, not a router issue: enable
+Wi-Fi Calling **for that SIM** (dual-SIM phones have a per-SIM toggle), reboot
+the phone, check for a carrier-settings update, and confirm the carrier has
+provisioned VoWiFi for that number. Wi-Fi-only tablets have no VoWiFi at all.
 
 ### What about 464XLAT / CLAT?
 

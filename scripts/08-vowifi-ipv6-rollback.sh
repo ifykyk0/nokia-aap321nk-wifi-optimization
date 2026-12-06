@@ -142,7 +142,19 @@ if command -v uci >/dev/null 2>&1; then
   UCI_CHANGED=0
   for val in $(uci -q get dhcp.ndk.address 2>/dev/null); do
     case "$val" in
-      */epdg.epc.mnc*.mcc405.pub.3gppnetwork.org/*)
+      /epdg.epc.mnc070.mcc405.*|/epdg.epc.mnc840.mcc405.*|\
+      /epdg.epc.mnc855.mcc405.*|/epdg.epc.mnc856.mcc405.*|\
+      /epdg.epc.mnc861.mcc405.*|/epdg.epc.mnc870.mcc405.*|\
+      /epdg.epc.mnc011.mcc404.*|/epdg.epc.mnc013.mcc404.*|\
+      /epdg.epc.mnc015.mcc404.*|/epdg.epc.mnc020.mcc404.*|\
+      /epdg.epc.mnc027.mcc404.*|/epdg.epc.mnc030.mcc404.*|\
+      /epdg.epc.mnc043.mcc404.*|/epdg.epc.mnc046.mcc404.*|\
+      /epdg.epc.mnc060.mcc404.*|/epdg.epc.mnc084.mcc404.*|\
+      /epdg.epc.mnc086.mcc404.*|/epdg.epc.mnc088.mcc404.*|\
+      /epdg.epc.mnc066.mcc405.*|/epdg.epc.mnc067.mcc405.*|\
+      /epdg.epc.mnc751.mcc405.*|/epdg.epc.mnc752.mcc405.*|\
+      /epdg.epc.mnc753.mcc405.*|/epdg.epc.mnc755.mcc405.*|\
+      /epdg.epc.mnc756.mcc405.*|/epdg.epc.mnc799.mcc405.*)
         uci del_list dhcp.ndk.address="$val" 2>/dev/null && UCI_CHANGED=1 ;;
     esac
   done

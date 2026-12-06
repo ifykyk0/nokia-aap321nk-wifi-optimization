@@ -586,6 +586,70 @@ conntrack -L -f ipv6 | grep 'dport=4500'
 After a phone airplane-mode toggle the tunnel should show `[ASSURED]` on the
 UDP 4500 flow and the Wi-Fi Calling icon should appear.
 
+### Other carriers: Vi (Vodafone Idea)
+
+Vi has the same disease as Jio's home ePDG, but the working address is
+different. Every Vi ePDG name publishes a **native-IPv6** AAAA in the
+`2402:3a80:1060::/...` range, whose ESP never comes back from this ISP:
+
+| MCC | MNCs seen |
+|---|---|
+| 404 | 011, 013, 015, 020, 027, 030, 043, 046, 060, 084, 086, 088 |
+| 405 | 066, 067, 751, 752, 753, 755, 756, 799 |
+
+Their IPv4 (`203.88.5.80/81/84/85`, `203.88.4.88`, `203.88.11.33`) does not
+answer either. The **NAT64 form of Vi's own IPv4 does answer**: replaying a
+real IKE_SA_INIT to `64:ff9b::cb58:551`, `64:ff9b::cb58:554` and
+`64:ff9b::cb58:458` returned a valid `ikev2_init[R]` within milliseconds.
+Pinning Vi names to those addresses makes the network path ready.
+
+Never point one carrier's ePDG name at another carrier's ePDG: the IMS
+authentication is tied to the SIM's IMSI. Use each carrier's own IPv4 through
+NAT64.
+
+The override format accepts an explicit MCC, so both carriers live in one
+list:
+
+```sh
+EPDG_OVERRIDES='070=64:ff9b::312c:befd;840=64:ff9b::312c:befd;855=64:ff9b::312c:befd;856=64:ff9b::312c:befd;861=64:ff9b::312c:befd;870=64:ff9b::312c:befd;404:020=64:ff9b::cb58:554;404:046=64:ff9b::cb58:458;405:751=64:ff9b::cb58:458'
+```
+
+`scripts/07` and `scripts/09` understand both `mnc=addr` (uses `EPDG_MCC`)
+and `mcc:mnc=addr`.
+
+To prove a carrier's ePDG is reachable without touching a phone, replay a
+captured IKE_SA_INIT at it:
+
+```sh
+# grab one IKE_SA_INIT from the WAN
+tcpdump -i eth0 -w /tmp/ike.pcap -c 1 'udp port 500'
+# send the UDP payload to the NAT64 address and watch for a reply
+# (a small UDP client on a laptop works; source port can be anything)
+```
+
+A reply means the network path is fine and any remaining failure is on the
+phone side (Wi-Fi Calling not enabled for that SIM, or carrier provisioning).
+
+### When the phone never sends a packet
+
+If the router is healthy but a phone still does not register, check whether
+the phone even tries:
+
+```sh
+tcpdump -i br-lan -n 'udp port 53 or udp port 500 or udp port 4500'
+```
+
+Toggle Wi-Fi Calling off/on while this runs. You should see:
+
+1. an `A`/`AAAA` query for `epdg.epc.mnc<mnc>.mcc<mcc>.pub.3gppnetwork.org`;
+2. UDP 500 IKE_SA_INIT to the answer, and a reply.
+
+No DNS query at all means the phone's IMS stack is not starting ePDG
+discovery. That is not a router problem: the SIM needs Wi-Fi Calling / VoWiFi
+provisioning, the per-SIM toggle must be on, and the phone may need a reboot
+or a carrier-settings update. Some tablets are Wi-Fi-only and have no VoWiFi
+at all.
+
 ### Where the state actually lives on this firmware
 
 The important discovery: `/` is an overlayfs whose upper layer is a **tmpfs**

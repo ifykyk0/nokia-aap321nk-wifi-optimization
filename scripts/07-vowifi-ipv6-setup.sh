@@ -423,7 +423,8 @@ fi
 # appears. Pin the hostname to the working NAT64 address instead.
 #
 # Configure in /etc/vowifi-ipv6.conf:
-#   EPDG_OVERRIDES="070=64:ff9b::312c:befd"
+#   EPDG_OVERRIDES="070=64:ff9b::312c:befd;404:020=64:ff9b::cb58:554"
+# Key format: "mnc=addr" (uses EPDG_MCC) or "mcc:mnc=addr" (explicit MCC).
 # The override is written to dnsmasq's conf-dir and to a managed block in
 # /etc/dnsmasq.ndk.conf (persistent, so it is active immediately after a
 # reboot, before the watchdog starts). dnsmasq is restarted only when the
@@ -438,11 +439,16 @@ if [ -n "${EPDG_OVERRIDES:-}" ]; then
   OLDIFS=$IFS
   IFS=';'
   for pair in $EPDG_OVERRIDES; do
-    mnc=${pair%%=*}
+    key=${pair%%=*}
     addr=${pair#*=}
-    [ -n "$mnc" ] && [ -n "$addr" ] || continue
-    case "$mnc" in *[!0-9]*) continue ;; esac
-    EPDG_LINES="${EPDG_LINES}address=/epdg.epc.mnc${mnc}.mcc${EPDG_MCC}.pub.3gppnetwork.org/${addr}
+    [ -n "$key" ] && [ -n "$addr" ] || continue
+    case "$key" in
+      *:*) mcc=${key%%:*}; mnc=${key#*:} ;;
+      *)   mcc=$EPDG_MCC;   mnc=$key ;;
+    esac
+    [ -n "$mcc" ] && [ -n "$mnc" ] || continue
+    case "$mcc$mnc" in *[!0-9]*) continue ;; esac
+    EPDG_LINES="${EPDG_LINES}address=/epdg.epc.mnc${mnc}.mcc${mcc}.pub.3gppnetwork.org/${addr}
 "
   done
   IFS=$OLDIFS

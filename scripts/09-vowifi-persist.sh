@@ -112,9 +112,14 @@ if [ -n "${EPDG_OVERRIDES:-}" ] && command -v uci >/dev/null 2>&1; then
   CHANGED=0
   OLDIFS=$IFS; IFS=';'
   for pair in $EPDG_OVERRIDES; do
-    mnc=${pair%%=*}; addr=${pair#*=}
-    [ -n "$mnc" ] && [ -n "$addr" ] || continue
-    val="/epdg.epc.mnc${mnc}.mcc${EPDG_MCC}.pub.3gppnetwork.org/${addr}"
+    key=${pair%%=*}; addr=${pair#*=}
+    [ -n "$key" ] && [ -n "$addr" ] || continue
+    case "$key" in
+      *:*) mcc=${key%%:*}; mnc=${key#*:} ;;
+      *)   mcc=$EPDG_MCC;   mnc=$key ;;
+    esac
+    case "$mcc$mnc" in *[!0-9]*) continue ;; esac
+    val="/epdg.epc.mnc${mnc}.mcc${mcc}.pub.3gppnetwork.org/${addr}"
     if ! uci -q get dhcp.ndk.address 2>/dev/null | tr ' ' '\n' | grep -Fqx "$val"; then
       uci add_list dhcp.ndk.address="$val" 2>/dev/null && CHANGED=1
     fi

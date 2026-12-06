@@ -226,6 +226,28 @@ sh scripts/08-vowifi-ipv6-rollback.sh
 
 > Do not disable the IPv6 firewall or add broad `ACCEPT` rules. The fix adds one prefix-scoped rule and keeps the vendor `REJECT` in place.
 
+**Phone never even tries (Android, a second SIM, or a tablet):** if the router
+is healthy and Jio works on one phone, but another phone/SIM never registers,
+check whether it sends an ePDG query at all:
+
+```sh
+tcpdump -i br-lan -n 'udp port 53 or udp port 500 or udp port 4500'
+```
+
+Toggle Wi-Fi Calling off/on during the capture. You should see a DNS query for
+`epdg.epc.mnc<mnc>.mcc<mcc>.pub.3gppnetwork.org`, then UDP 500 IKE. **No DNS
+query means the phone's IMS is not starting discovery** — that is not a router
+problem. Check the per-SIM Wi-Fi Calling toggle (dual-SIM phones have one per
+SIM), reboot the phone, install any carrier-settings update, and confirm the
+carrier has provisioned VoWiFi for that number. A Wi-Fi-only tablet cannot do
+VoWiFi.
+
+If the query happens but the answer is a native `2402:...` address, the ePDG
+pin for that carrier is missing (see `VOWIFI-IPV6.md` 6.8; Vi uses `mcc404`).
+If the query happens and the answer is `64:ff9b::...` but there is no IKE, the
+phone is not starting the IPsec tunnel; if IKE goes out with no reply, the
+NAT64 target for that carrier is wrong.
+
 ---
 
 ## Internet feels laggy after the VoWiFi work (slow page load, buffering, high ping)

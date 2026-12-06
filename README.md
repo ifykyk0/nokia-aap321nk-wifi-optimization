@@ -514,7 +514,7 @@ The watchdog also handles three things that silently break VoWiFi later:
 
 - **Prefix rotation:** it follows the new WAN `/64`, re-advertises old prefixes with preferred lifetime 0, and rebuilds proxy-NDP/`/128` entries.
 - **Resolver drift:** Nokia rewrites the resolver files on WAN events, which removes DNS64. The watchdog re-asserts the upstream DNS64 resolver and backs up the vendor files.
-- **Native-IPv6 ePDG that this ISP cannot route back:** IKE gets replies but ESP never returns. Pin the ePDG hostname to a working NAT64 address with `EPDG_OVERRIDES` in `/etc/vowifi-ipv6.conf` (see `docs/VOWIFI-IPV6.md` 6.8).
+- **Native-IPv6 ePDG that this ISP cannot route back:** IKE gets replies but ESP never returns. Pin the ePDG hostname to a working NAT64 address with `EPDG_OVERRIDES` in `/etc/vowifi-ipv6.conf` (see `docs/VOWIFI-IPV6.md` 6.8). The key format is `mnc=addr` or `mcc:mnc=addr`, so Jio (`mcc405`) and Vi (`mcc404`) can be pinned together. Use each carrier's own IPv4 through NAT64, never another carrier's ePDG.
 
 Phones behind a mesh node often never appear in the gateway's neighbour table, so the watchdog also discovers client addresses from `conntrack`.
 
