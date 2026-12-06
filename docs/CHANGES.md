@@ -650,6 +650,63 @@ provisioning, the per-SIM toggle must be on, and the phone may need a reboot
 or a carrier-settings update. Some tablets are Wi-Fi-only and have no VoWiFi
 at all.
 
+### When the phone sends IKE to a stale ePDG address (Samsung)
+
+Some Samsung devices cache the ePDG server pool inside `com.sec.epdg` and keep
+using it even when DNS returns a different, working address. The router looks
+healthy: the FQDN resolves to `64:ff9b::312c:befd`, but the phone keeps sending
+`IKE_SA_INIT` to an old address such as `49.44.190.242`, gets no reply, and
+retransmits until `ERIS_NO_IKE_SA_INIT_RESPONSE`.
+
+This was reproduced on a Galaxy Tab S9 FE (SM-X516B, CSC INS). The logs showed:
+
+```
+[ServerSelection] getEpdgServerIp, currentEpdgIpCounter=-1 reset with cached IP ...
+[IKE] initiating IKE_SA ims[8] to 64:ff9b::312c:bef2   # 49.44.190.242
+[IKE] giving up after 3 retransmits
+[ErisClient] ... error = ERIS_NO_IKE_SA_INIT_RESPONSE
+```
+
+A phone reboot did not clear it, because the pool is persisted under
+`/data/data/com.sec.epdg`. Carrier config had no static address
+(`iwlan.epdg_static_address_string` was empty), so it was purely a stale cache.
+
+Fix (device side, one time):
+
+```sh
+adb shell pm clear com.sec.epdg
+adb shell am force-stop com.sec.epdg
+# Settings -> Connections -> Wi-Fi Calling -> toggle OFF, then ON
+```
+
+`pm clear` also turns the Wi-Fi Calling toggle off, so re-enable it. On the next
+attempt the log showed `resetEpdgServerIpAddressAndPool, reason=RESET_ALL`,
+`Setting epdg server ip address from FQDN`, then:
+
+```
+[IKE] initiating IKE_SA ims[1] to 64:ff9b::312c:befd
+[IKE] sending packet ... to 64:ff9b::312c:befd[500]
+[NONESP-encap] ikev2_auth[I] / [R] on 4500
+[ESP] UDP-encap both directions
+[PdnController] EpdgEvent onEpdgConnected: apnType=ims connected=true EpdgConnected=true
+[ImsRegStateUtil] onRegistered[0]: VoWifi is connected
+```
+
+Router-side proof after the fix:
+
+```
+# tcpdump -i br-lan 'udp port 500 or udp port 4500'
+ikev2_init[I] -> ikev2_init[R]
+ikev2_auth[I] -> ikev2_auth[R]
+UDP-encap: ESP(spi=...) both ways
+# conntrack -L | grep dport=4500
+... [ASSURED]
+```
+
+The persistent DNS override is unchanged; once the cache holds the correct
+address it survives later reboots. If a device is later seen sending IKE to an
+unreachable ePDG, repeat the `pm clear` step rather than changing the router.
+
 ### Where the state actually lives on this firmware
 
 The important discovery: `/` is an overlayfs whose upper layer is a **tmpfs**

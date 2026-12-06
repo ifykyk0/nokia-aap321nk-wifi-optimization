@@ -248,6 +248,62 @@ If the query happens and the answer is `64:ff9b::...` but there is no IKE, the
 phone is not starting the IPsec tunnel; if IKE goes out with no reply, the
 NAT64 target for that carrier is wrong.
 
+**IKE goes out but the phone keeps retransmitting and never gets a reply
+(Samsung / One UI):** the phone is using a **stale ePDG address cached inside
+`com.sec.epdg`**. The router answer is correct, but Samsung's IMS stack ignores
+the fresh DNS answer and reuses an old server pool. This was seen on a Galaxy
+Tab S9 FE (SM-X516B, CSC INS): the cache held `49.44.190.242` while DNS and the
+live ePDG were `49.44.190.253`, so every `IKE_SA_INIT` timed out with
+`ERIS_NO_IKE_SA_INIT_RESPONSE`, and the service then throttled itself
+(`ThrottleManager: TIMEOUT_ERROR`).
+
+Confirm from the device over ADB:
+
+```sh
+adb shell logcat -d -v time | grep -E 'initiating IKE_SA|ERIS_NO_IKE_SA_INIT_RESPONSE|resetEpdgServerIpAddressAndPool'
+adb shell dumpsys carrier_config | grep -E 'epdg_static_address|epdg_address'
+```
+
+If the log shows `initiating IKE_SA ... to <wrong IP>` while
+`nslookup -type=AAAA <EPDG_FQDN> 127.0.0.1` on the router returns the correct
+`64:ff9b::...`, clear the cached pool and force a fresh lookup:
+
+```sh
+adb shell pm clear com.sec.epdg          # clears the stale ePDG server pool
+adb shell am force-stop com.sec.epdg
+```
+
+Then on the tablet: **Settings -> Connections -> Wi-Fi Calling -> toggle OFF,
+then ON**. `pm clear` also resets the Wi-Fi Calling toggle to **off**, so you
+must turn it back on.
+
+On the next attempt the log should show
+`resetEpdgServerIpAddressAndPool, reason=RESET_ALL`,
+`Setting epdg server ip address from FQDN`, then
+`initiating IKE_SA ... to 64:ff9b::312c:befd`. A full `IKE_AUTH` + ESP exchange
+plus `EpdgEvent onEpdgConnected ... EpdgConnected=true` and
+`onRegistered[0]: VoWifi is connected` means the tunnel is up.
+
+A tablet reboot alone does **not** clear this cache (it lives in
+`/data/data/com.sec.epdg`), which is why it looks like a carrier or router
+problem. The cache is a one-time device issue, not a router setting: the
+persistent DNS override already returns the correct address, so once the cache
+holds the right IP it survives later reboots.
+
+**Airplane-mode test (forces a fresh Wi-Fi-only registration):** to tell a
+handover failure apart from a discovery failure, put the phone in **airplane
+mode with Wi-Fi on**, then capture on the router:
+
+```sh
+tcpdump -i br-lan -n 'ether host AA:BB:CC:DD:EE:FF and (udp port 53 or udp port 500 or udp port 4500 or proto 50)'
+```
+
+A fresh WLAN registration sends `IKE_SA_INIT` directly, without the
+LTE-to-Wi-Fi handover logic (`getHandoverThresholdMet: false`,
+`HandoverConnectingState ... IPSEC_CONN_FAIL`). If IKE appears here but not
+during normal use, the problem is handover policy on the phone, not the
+network.
+
 ---
 
 ## Internet feels laggy after the VoWiFi work (slow page load, buffering, high ping)

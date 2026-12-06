@@ -747,6 +747,12 @@ Calling benefits:
   client addresses from `conntrack`, not from a fixed MAC list.
 - If a phone shows "Wi-Fi Calling" but calls fail, check the carrier/IMS side;
   an `[ASSURED]` ESP flow means the network path is fine.
+- Samsung devices can cache an old ePDG address inside `com.sec.epdg` and keep
+  sending IKE there even when DNS returns the right NAT64 answer. If the phone
+  retransmits `IKE_SA_INIT` to an unreachable address and ends with
+  `ERIS_NO_IKE_SA_INIT_RESPONSE`, clear the cache once with
+  `adb shell pm clear com.sec.epdg`, then toggle Wi-Fi Calling off/on. See
+  `TROUBLESHOOTING.md` ("Wi-Fi Calling does not register").
 
 If Android or a tablet never registers, first check whether it even sends an
 ePDG query:
