@@ -679,6 +679,9 @@ adb shell am force-stop com.sec.epdg
 # Settings -> Connections -> Wi-Fi Calling -> toggle OFF, then ON
 ```
 
+The same steps are wrapped in `scripts/10-fix-samsung-epdg-cache.sh` (run it on
+the PC with `adb`, not on the router).
+
 `pm clear` also turns the Wi-Fi Calling toggle off, so re-enable it. On the next
 attempt the log showed `resetEpdgServerIpAddressAndPool, reason=RESET_ALL`,
 `Setting epdg server ip address from FQDN`, then:

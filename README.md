@@ -548,6 +548,27 @@ cached NAT64 answer stays valid because `64:ff9b::/96` never changes. After a
 gateway reboot the UCI override is live before `dnsmasq` finishes starting, the
 S99 hook restores the scripts, and the phone re-registers on its own.
 
+### Android / Samsung: stale ePDG cache
+
+The router can be perfect and a Samsung device can still fail, because it
+caches the ePDG server pool inside `com.sec.epdg` and keeps using an old
+address after the carrier rotates it. The phone then retransmits IKE to a dead
+IP and ends with `ERIS_NO_IKE_SA_INIT_RESPONSE`. A phone reboot does not clear
+it. Fix it once with the helper (run on the PC with `adb`, not on the router):
+
+```sh
+ADB="/c/platform-tools/platform-tools/adb.exe" sh scripts/10-fix-samsung-epdg-cache.sh
+```
+
+It runs `pm clear com.sec.epdg`, opens Wi-Fi Calling settings, and verifies the
+next IKE goes to the router's NAT64 answer. `pm clear` turns the Wi-Fi Calling
+toggle off, so re-enable it. After this the cache holds the correct address and
+survives reboots; the router's DNS override is already persistent.
+
+This is a device-side one-time fix. Do not try to redirect the IPv6 NAT64 path
+on the gateway: this firmware has no `ip6tables` nat table (NAT64 is offloaded
+through NSS/`nat46`), so the address must be corrected on the phone.
+
 Rollback:
 
 ```sh
