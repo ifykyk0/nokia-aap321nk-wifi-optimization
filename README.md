@@ -514,28 +514,39 @@ The watchdog also handles three things that silently break VoWiFi later:
 
 - **Prefix rotation:** it follows the new WAN `/64`, re-advertises old prefixes with preferred lifetime 0, and rebuilds proxy-NDP/`/128` entries.
 - **Resolver drift:** Nokia rewrites the resolver files on WAN events, which removes DNS64. The watchdog re-asserts the upstream DNS64 resolver and backs up the vendor files.
-- **Native-IPv6 ePDG that this ISP cannot route back:** IKE gets replies but ESP never returns. Pin the ePDG hostname to a working NAT64 address with `EPDG_OVERRIDES` in `/etc/vowifi-ipv6.conf` (see `docs/VOWIFI-IPV6.md` 6.8). The override is written to a persistent `dnsmasq` block in `/etc/dnsmasq.ndk.conf`, so it is active immediately after a gateway reboot.
+- **Native-IPv6 ePDG that this ISP cannot route back:** IKE gets replies but ESP never returns. Pin the ePDG hostname to a working NAT64 address with `EPDG_OVERRIDES` in `/etc/vowifi-ipv6.conf` (see `docs/VOWIFI-IPV6.md` 6.8).
 
 Phones behind a mesh node often never appear in the gateway's neighbour table, so the watchdog also discovers client addresses from `conntrack`.
 
 ```sh
 sh scripts/07-vowifi-ipv6-setup.sh
+sh scripts/09-vowifi-persist.sh     # make it survive a gateway reboot
 ```
+
+`09` is required: `/etc` is a tmpfs on this device, so `07` alone is lost on
+reboot. `09` puts the ePDG override in persistent UCI (`dhcp.ndk.address`, read
+by `dnsmasq` at S19) and stores the scripts in `/configs/vowifi`, restored at
+S99 by the vendor hook `/configs/pre_app_boot.sh`.
 
 Verify:
 
 ```sh
+uci show dhcp.ndk | grep address
+grep address= /var/etc/dnsmasq.conf.ndk
+cat /tmp/vowifi-persist.log
 ip6tables -S FORWARD_IPV6_PREFIX | head
 ip -6 neigh show proxy
 nslookup -type=AAAA ipv4only.arpa 127.0.0.1
 nslookup -type=AAAA <EPDG_FQDN> 127.0.0.1
-sed -n '/^# BEGIN vowifi-epdg$/,/^# END vowifi-epdg$/p' /etc/dnsmasq.ndk.conf
 conntrack -L -f ipv6 | grep -E 'dport=4500|proto=50'
 ```
 
 Expected: the ePDG resolves to a `64:ff9b::` address, the IPsec flow shows `[ASSURED]`, and the phone displays Wi-Fi Calling. If the tunnel is `[ASSURED]` but the icon is still missing, the IPsec path is fine and the carrier's IMS registration is being rejected.
 
-After an ODU reboot (WAN prefix rotation) the router self-heals, but the phone may keep the old DNS answer; one airplane-mode toggle flushes it. After a gateway reboot everything is restored automatically by the procd service and the persistent `dnsmasq` block.
+After an ODU reboot (WAN prefix rotation) the router self-heals; the phone's
+cached NAT64 answer stays valid because `64:ff9b::/96` never changes. After a
+gateway reboot the UCI override is live before `dnsmasq` finishes starting, the
+S99 hook restores the scripts, and the phone re-registers on its own.
 
 Rollback:
 

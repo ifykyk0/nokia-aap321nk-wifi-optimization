@@ -136,6 +136,37 @@ rm -f /etc/vowifi-ipv6.conf
 rm -f /etc/rc.d/K*vowifi-ipv6 /etc/rc.d/S*vowifi-ipv6
 rm -f /tmp/vowifi-ipv6.log
 
+echo "Removing persistent boot hook and payload ..."
+# Remove the UCI ePDG override (persistent in /etc/config/dhcp).
+if command -v uci >/dev/null 2>&1; then
+  UCI_CHANGED=0
+  for val in $(uci -q get dhcp.ndk.address 2>/dev/null); do
+    case "$val" in
+      */epdg.epc.mnc*.mcc405.pub.3gppnetwork.org/*)
+        uci del_list dhcp.ndk.address="$val" 2>/dev/null && UCI_CHANGED=1 ;;
+    esac
+  done
+  if [ "$UCI_CHANGED" -eq 1 ]; then
+    uci commit dhcp 2>/dev/null || true
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+  fi
+fi
+
+# Restore/remove the pre_app_boot.sh hook, never a vendor/user hook.
+if [ -f /configs/pre_app_boot.sh.pre-vowifi ]; then
+  mv -f /configs/pre_app_boot.sh.pre-vowifi /configs/pre_app_boot.sh
+elif [ -f /configs/pre_app_boot.sh ] && \
+     grep -q 'VoWiFi IPv6 passthrough' /configs/pre_app_boot.sh 2>/dev/null; then
+  rm -f /configs/pre_app_boot.sh
+fi
+# Legacy mount_post_script.sh hook, only if it is ours.
+if [ -f /configs/mount_post_script.sh ] && \
+   grep -q 'VoWiFi IPv6 passthrough' /configs/mount_post_script.sh 2>/dev/null; then
+  rm -f /configs/mount_post_script.sh
+fi
+rm -rf /configs/vowifi
+rm -f /tmp/vowifi-persist.log
+
 echo
 echo "Rolled back. Reboot recommended."
 echo "Note: LAN clients will lose global IPv6 until radvd/forwarding is configured again."

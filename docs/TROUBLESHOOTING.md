@@ -166,6 +166,9 @@ nslookup -type=AAAA <EPDG_FQDN> 127.0.0.1
 nslookup -type=A    <EPDG_FQDN> 127.0.0.1
 conntrack -L -f ipv6 | grep -E 'dport=4500|proto=50'
 sed -n '/^# BEGIN vowifi-epdg$/,/^# END vowifi-epdg$/p' /etc/dnsmasq.ndk.conf
+uci show dhcp.ndk | grep address
+grep address= /var/etc/dnsmasq.conf.ndk
+cat /tmp/vowifi-persist.log
 tail -20 /tmp/vowifi-ipv6.log
 ```
 
@@ -189,10 +192,18 @@ EPDG_OVERRIDES='070=64:ff9b::312c:befd;840=64:ff9b::312c:befd;855=64:ff9b::312c:
 ```
 
 **After an ODU or gateway reboot the icon dies again:** the WAN prefix rotated
-and the phone cached the old ePDG answer. The router side self-heals; the
-phone needs one airplane-mode toggle to flush its DNS cache. Verify the
-persistent override block is present in `/etc/dnsmasq.ndk.conf` (it is read at
-boot) and that `/etc/rc.d/S99vowifi-ipv6` exists.
+and the phone cached the old ePDG answer. After an **ODU** reboot the router
+self-heals and the phone may need one airplane-mode toggle. After a **gateway**
+reboot it should come back on its own; if it does not, check:
+
+```sh
+uci show dhcp.ndk | grep address     # persistent override present?
+grep address= /var/etc/dnsmasq.conf.ndk
+cat /tmp/vowifi-persist.log          # S99 hook ran?
+ps w | grep '[v]owifi-ipv6.sh'       # exactly one watchdog?
+```
+
+If the UCI list is empty, re-run `sh scripts/09-vowifi-persist.sh`.
 
 **If the tunnel is `[ASSURED]` but the icon is still missing:** the IPsec path
 is fine; the carrier's IMS core is rejecting the registration. Check the
@@ -200,10 +211,11 @@ phone's Wi-Fi Calling setting, carrier provisioning and the ePDG hostname the
 phone resolves. A weak 5 GHz link or a two-hop mesh backhaul can also make the
 tunnel flap, so the icon never stays.
 
-**Fix:** follow [`VOWIFI-IPV6.md`](VOWIFI-IPV6.md), or run the installer:
+**Fix:** follow [`VOWIFI-IPV6.md`](VOWIFI-IPV6.md), or run the installers:
 
 ```sh
 sh scripts/07-vowifi-ipv6-setup.sh
+sh scripts/09-vowifi-persist.sh
 ```
 
 **Rollback:**

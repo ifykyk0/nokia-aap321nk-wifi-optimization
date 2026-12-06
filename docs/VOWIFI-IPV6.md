@@ -497,17 +497,39 @@ missing.
 
 ## 8. Persistence and reboot behavior
 
-- `S99vowifi-ipv6` starts the watchdog after the network and firewall.
+`/etc` on this device is **not** persistent: `/` is an overlayfs whose upper
+layer is a tmpfs (`/tmp/root/upper`), so everything written to `/etc` is lost
+on reboot. The vendor only persists the paths listed in
+`/etc/HB_Config.json` -> `OverlayParams.OverlayPersistentFileList`
+(`/etc/config`, `/lib/wifi/wifi_nss_*`, `/home`, `/etc/dropbear`), restored
+from `/configs/overlay` by `/usr/exe/link.sh`.
+
+The setup therefore uses two persistent layers:
+
+1. **UCI for the ePDG override.** `/etc/config/dhcp` is a symlink into
+   `/configs/overlay/etc/config/dhcp`, so `list address` entries survive.
+   `dnsmasq`'s init script turns `dhcp.ndk.address` into `--address=` lines
+   when it generates `/var/etc/dnsmasq.conf.ndk` at S19. The phone gets the
+   NAT64 answer on its first query after a reboot, before any watchdog starts.
+2. **`/configs` for the scripts.** `/configs/vowifi/restore.sh` is called by
+   `/configs/pre_app_boot.sh`, which `/etc/init.d/commit_image` (S99) runs
+   directly with `sh`. It restores the scripts into `/etc`, re-ensures the UCI
+   list, appends the sysctl and `firewall.user` hooks if missing, and starts
+   the watchdog.
+
+Do **not** use `/configs/mount_post_script.sh`: on this build
+`/usr/exe/post_script.sh` runs it through `/sbin/saferun`, and `saferun` fails
+here (`/sbin/customer_logset` is missing, rc=11/28).
+
+Once running, the watchdog re-checks every 5 seconds:
+
 - `/etc/firewall.user` re-applies the rules after every `fw3 reload`.
-- The watchdog re-checks every 5 seconds, so a missing rule is restored even
-  if a package or vendor script flushes it later.
+- A missing rule is restored even if a package or vendor script flushes it.
 - The WAN prefix is detected at runtime. If the ISP changes it, radvd is
   rewritten and old proxy/`/128` entries are pruned.
-- The ePDG AAAA override lives in `/etc/dnsmasq.ndk.conf` (persistent), so it
-  is active immediately after a gateway reboot; the `/tmp` copy is recreated
-  by the watchdog.
-- `fw3 reload` briefly drops IPv6 forwarding. The IPsec tunnel usually
-  re-establishes on its own within a few seconds.
+
+`fw3 reload` briefly drops IPv6 forwarding. The IPsec tunnel usually
+re-establishes on its own within a few seconds.
 
 Tested: after `fw3 reload`, the `FORWARD_IPV6_PREFIX` ACCEPT rule and DNS DNAT
 rules were present again as exactly one copy each (one prefix rule, one TCP and
@@ -615,7 +637,7 @@ Reboot afterwards to confirm that the old behavior is fully restored.
 | ePDG has no AAAA after a WAN event | Nokia rewrote the resolver files; DNS64 lost | `cat /etc/dns_resolv_ipv4.conf`, `nslookup -type=AAAA ipv4only.arpa 127.0.0.1`, `tail /tmp/vowifi-ipv6.log` |
 | Phone keeps trying IPv4 ePDG | no DNS64 AAAA for the ePDG, or upstream DNS64 returns SERVFAIL | same checks as above; the log should show `resolver -> <UPSTREAM_DNS> (DNS64)` |
 | IKE replies but ESP never returns | phone picked a native-IPv6 ePDG that this ISP cannot route back | `conntrack -L -f ipv6 \| grep 'proto=50'` shows outbound ESP with 0 reply; pin the hostname to a working NAT64 address (6.8) |
-| Icon works, then dies after an ODU/gateway reboot | prefix rotated and the phone cached the old ePDG answer | `nslookup -type=AAAA <EPDG_FQDN> 127.0.0.1`, `sed -n '/BEGIN vowifi-epdg/,/END vowifi-epdg/p' /etc/dnsmasq.ndk.conf`; toggle airplane mode to flush the phone cache |
+| Icon works, then dies after an ODU/gateway reboot | prefix rotated and the phone cached the old ePDG answer | `nslookup -type=AAAA <EPDG_FQDN> 127.0.0.1`, `uci show dhcp.ndk | grep address`; toggle airplane mode to flush the phone cache |
 | Tunnel `[ASSURED]` but no Wi-Fi Calling icon | carrier IMS registration rejected | check the phone's Wi-Fi Calling setting, carrier provisioning and the ePDG hostname the phone resolves; the IPsec tunnel itself is up |
 
 Useful logs:
@@ -662,3 +684,62 @@ This document uses placeholders:
 
 Do not publish real prefixes, public addresses, MAC addresses, phone addresses
 or packet captures. See [`SANITIZATION.md`](SANITIZATION.md).
+
+---
+
+## 13. FAQ: default behaviour, persistence and other phones
+
+### Why does Wi-Fi Calling not work on this gateway out of the box?
+
+Four independent defaults all break it at the same time:
+
+1. **No global IPv6 on the LAN.** `ndk_radvd` ships `AdvDefaultLifetime 0` and
+   no `prefix` block, so clients get only a link-local address and have no IPv6
+   source to reach the ePDG with.
+2. **The vendor prefix policy rejects it anyway.**
+   `FORWARD_IPV6_PREFIX` ends with
+   `-i br-lan -j REJECT --reject-with icmp6-policy-fail`, which runs before the
+   generic `RELATED,ESTABLISHED` accept.
+3. **DHCP hands out third-party DNS** that does not synthesise DNS64/NAT64
+   AAAA records for IPv4-only ePDG names.
+4. **The carrier side is broken too.** IPv4 IKEv2 to the ePDG gets no reply at
+   all, and the phone's home ePDG publishes a native IPv6 address whose **ESP
+   replies never come back** from this ISP.
+
+So the default state is: the phone has no usable IPv6 path, falls back to the
+dead IPv4 ePDG, and Wi-Fi Calling never registers. Nothing on the phone is
+misconfigured; the path is missing end to end.
+
+### Is the fix permanent across reboots?
+
+Yes, with `scripts/09`. It was verified on hardware after a full gateway
+reboot: the UCI ePDG override survived, `dnsmasq` generated the `address=`
+lines at S19, the S99 hook restored the scripts and started one watchdog, and
+the phone re-established its own IPsec flow (`dport=4500`, `[ASSURED]`)
+without any manual step.
+
+Two layers make that work: UCI `dhcp.ndk.address` for the DNS answer (live
+before `dnsmasq` finishes starting) and `/configs/vowifi` + the vendor hook
+`/configs/pre_app_boot.sh` for the scripts and watchdog.
+
+### Does it also work for Android?
+
+Yes. Android and iOS use the same 3GPP ePDG discovery: the FQDN is built from
+the SIM's MCC/MNC, then IKEv2 on UDP 500/4500 with ESP. Everything the fix
+changes is on the network side, so any phone that supports carrier Wi-Fi
+Calling benefits:
+
+- Android needs **Wi-Fi Calling enabled** in Settings and carrier provisioning
+  on the SIM (the same requirement as on mobile data).
+- Because `address=` also suppresses the ePDG's `A` record, Android cannot fall
+  back to the dead IPv4 ePDG; it uses the NAT64 AAAA like the iPhone.
+- Android's per-network MAC randomisation does not matter: the watchdog learns
+  client addresses from `conntrack`, not from a fixed MAC list.
+- If a phone shows "Wi-Fi Calling" but calls fail, check the carrier/IMS side;
+  an `[ASSURED]` ESP flow means the network path is fine.
+
+### What about 464XLAT / CLAT?
+
+Not needed. The phone gets a real global IPv6 address from the passthrough, so
+it speaks IPv6 natively. NAT64 is used only for the IPv4-only ePDG, through the
+stable `64:ff9b::/96` prefix.

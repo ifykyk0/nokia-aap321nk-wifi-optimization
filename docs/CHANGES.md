@@ -516,7 +516,7 @@ DNS-based ad blocking currently share the same resolver.
 ### Why the icon came back after a reboot
 
 After the ISP outdoor unit (ODU) was rebooted, the WAN `/64` rotated again
-(`2409:40e4:2050:4253` -> `2409:40e5:11b2:b626`) and the icon disappeared.
+(`<OLD_WAN_PREFIX>` -> `<NEW_WAN_PREFIX>`) and the icon disappeared.
 Three things were true at the same time:
 
 1. The phone's home ePDG (`epdg.epc.mnc070.mcc405...`) resolves to a
@@ -552,14 +552,17 @@ Then re-run the installer:
 sh scripts/07-vowifi-ipv6-setup.sh
 ```
 
-`scripts/07` writes the override to two places:
+`scripts/07` writes the override at runtime to two places:
 
 - `/tmp/dnsmasq.ndk.d/zz-vowifi-epdg.conf` — active immediately;
-- a managed `# BEGIN vowifi-epdg` block in `/etc/dnsmasq.ndk.conf` — persistent,
-  so it is read by `dnsmasq` at boot **before** the watchdog starts.
+- a managed `# BEGIN vowifi-epdg` block in `/etc/dnsmasq.ndk.conf` — survives
+  `dnsmasq` restarts and `fw3 reload`.
 
 The watchdog re-asserts both every 5 s, so a vendor rewrite of the config
 does not stick. `dnsmasq` is restarted only when the content changes.
+
+`/etc` is **not** persistent on this device (see below), so `scripts/09`
+moves the override into UCI, where it is re-read at boot.
 
 ### Verify
 
@@ -572,8 +575,9 @@ done
 # the A record is gone (phone cannot fall back to IPv4)
 nslookup -type=A epdg.epc.mnc070.mcc405.pub.3gppnetwork.org 127.0.0.1
 
-# persistent block is present
-sed -n '/^# BEGIN vowifi-epdg$/,/^# END vowifi-epdg$/p' /etc/dnsmasq.ndk.conf
+# override is in persistent UCI and in the generated config
+uci show dhcp.ndk | grep address
+grep address= /var/etc/dnsmasq.conf.ndk
 
 # tunnel is real
 conntrack -L -f ipv6 | grep 'dport=4500'
@@ -582,22 +586,96 @@ conntrack -L -f ipv6 | grep 'dport=4500'
 After a phone airplane-mode toggle the tunnel should show `[ASSURED]` on the
 UDP 4500 flow and the Wi-Fi Calling icon should appear.
 
+### Where the state actually lives on this firmware
+
+The important discovery: `/` is an overlayfs whose upper layer is a **tmpfs**
+(`upperdir=/tmp/root/upper`). Anything written to `/etc` is RAM and disappears
+on reboot. Only these partitions are real flash:
+
+| Mount | Device | Persistent |
+|---|---|---|
+| `/configs` | ubi15 | yes |
+| `/backup` | ubi16 | yes |
+| `/logs` | ubi20 | yes |
+| `/opt` | ubi22 | yes |
+| `/` (and `/etc`, `/tmp`) | overlayfs on tmpfs | no |
+
+The vendor persists only a whitelist of paths from `/configs/overlay`
+(`/etc/HB_Config.json` -> `OverlayParams.OverlayPersistentFileList`):
+`/etc/config`, `/lib/wifi/wifi_nss_*`, `/home`, `/etc/dropbear`. On boot,
+`/usr/exe/link.sh` symlinks each of those back from `/configs/overlay`.
+
+Two vendor boot hooks exist:
+
+| Hook | When | Works here? |
+|---|---|---|
+| `/configs/mount_post_script.sh` (via `/etc/init.d/startup` -> `/usr/exe/post_script.sh mount` -> `/sbin/saferun`) | S00 | **no** — `saferun` is broken on this build (`/sbin/customer_logset` missing, rc=11/28) |
+| `/configs/pre_app_boot.sh` (via `/etc/init.d/commit_image`, plain `sh`) | S99 | yes |
+
+`factory_back_default` only wipes `/configs` when a factory-reset flag is set,
+so our files are safe across normal reboots.
+
+### Two-layer persistence (`scripts/09`)
+
+`scripts/09-vowifi-persist.sh` makes the setup reboot-proof in two independent
+layers:
+
+1. **ePDG override in UCI.** `/etc/config/dhcp` is a symlink to
+   `/configs/overlay/etc/config/dhcp`, so `list address` entries survive.
+   `dnsmasq`'s init script expands `dhcp.ndk.address` into `--address=` lines
+   while it generates `/var/etc/dnsmasq.conf.ndk` at **S19**. The phone
+   therefore gets the NAT64 answer on its first query after a reboot, before
+   any watchdog runs. `ndk_rgwstack` resets `cachesize`/`port` but never
+   touches `address`.
+2. **Payload on `/configs`.** Scripts are copied to `/configs/vowifi/`, and
+   `/configs/pre_app_boot.sh` runs `/configs/vowifi/restore.sh` at S99. That
+   restores the scripts into `/etc`, re-ensures the UCI list, appends the
+   sysctl and `firewall.user` hooks if missing, and starts the watchdog.
+
 ### Reboot persistence checklist
 
 | Piece | Where | Survives gateway reboot |
 |---|---|---|
-| Watchdog service | `/etc/init.d/vowifi-ipv6`, `/etc/rc.d/S99vowifi-ipv6` | yes (procd) |
-| Interfaces + ePDG list | `/etc/vowifi-ipv6.conf` | yes |
-| ePDG override | `/etc/dnsmasq.ndk.conf` managed block | yes (read at dnsmasq start) |
+| ePDG override | UCI `dhcp.ndk.address` -> `/var/etc/dnsmasq.conf.ndk` at S19 | yes |
 | ePDG override (fast path) | `/tmp/dnsmasq.ndk.d/zz-vowifi-epdg.conf` | recreated by watchdog |
+| Watchdog scripts | `/configs/vowifi/` -> restored to `/etc` at S99 | yes |
+| Watchdog process | procd `/etc/init.d/vowifi-ipv6`, plus direct `sh` fallback | yes |
+| Interfaces + ePDG list | `/configs/vowifi/vowifi-ipv6.conf` | yes |
 | Resolver (DNS64) | `/etc/dns_resolv_ipv4*.conf`, `/etc/resolv.conf`, secure-DNS files | re-asserted by watchdog |
 | radvd prefix | `/etc/radvd.conf` | rewritten by watchdog |
 | Firewall prefix rule | `FORWARD_IPV6_PREFIX` via `/etc/firewall.user` | re-added on `fw3 reload` |
-| sysctls | `/etc/sysctl.conf` | yes |
+| sysctls | `/etc/sysctl.conf` (restored at S99) | yes |
 
 An **ODU reboot** only rotates the prefix; the watchdog follows it within a
-few seconds. A **gateway reboot** wipes `/tmp`, but the persistent
-`dnsmasq` block and the procd service restore everything automatically.
+few seconds. A **gateway reboot** wipes `/etc` and `/tmp`, but UCI + the S99
+hook restore everything automatically.
+
+Verified on hardware after a full gateway reboot (no manual step):
+
+- `uci show dhcp.ndk` still listed all six ePDG addresses, and
+  `/var/etc/dnsmasq.conf.ndk` had them as `address=` lines 12-17.
+- `/tmp/vowifi-persist.log` showed `sysctl block restored`,
+  `firewall.user hook restored`, `watchdog started via procd`,
+  `restore complete`.
+- Exactly one watchdog and one `ndk_radvd` were running, the new WAN `/64`
+  (`<WAN_PREFIX>::/64`) was in `radvd.conf` and in
+  `FORWARD_IPV6_PREFIX`, and proxy-NDP entries followed the new prefix.
+- All six ePDG names resolved to `64:ff9b::312c:befd`, the `A` record was
+  empty, `ipv4only.arpa` returned `64:ff9b::c000:ab` / `64:ff9b::c000:aa`.
+- The phone re-registered by itself: UDP 500 and UDP 4500 flows to
+  `64:ff9b::312c:befd` came back `[ASSURED]`.
+
+### Verify after a reboot
+
+```sh
+uci show dhcp.ndk | grep address            # persistent override
+grep address= /var/etc/dnsmasq.conf.ndk     # generated at dnsmasq start
+cat /tmp/vowifi-persist.log                 # S99 restore ran
+ps w | grep '[v]owifi-ipv6.sh'              # exactly one watchdog
+ip -6 neigh show proxy                      # proxy NDP re-added
+ip6tables -S FORWARD_IPV6_PREFIX            # prefix rule re-added
+conntrack -L -f ipv6 | grep -E 'dport=4500|proto=50'
+```
 
 ### Rollback
 
@@ -605,7 +683,9 @@ few seconds. A **gateway reboot** wipes `/tmp`, but the persistent
 sh scripts/08-vowifi-ipv6-rollback.sh
 ```
 
-The rollback removes the managed block from `/etc/dnsmasq.ndk.conf`, deletes
+The rollback removes the UCI `dhcp.ndk.address` entries, restores or removes
+`/configs/pre_app_boot.sh` (a vendor copy is kept as `.pre-vowifi`), deletes
+`/configs/vowifi`, removes the managed block from `/etc/dnsmasq.ndk.conf` and
 the conf-dir file, restores the resolver backups and restarts `dnsmasq`.
 
 ---
@@ -618,3 +698,4 @@ the conf-dir file, restores the resolver backups and restarts `dnsmasq`.
 - 5 GHz: unchanged (ch52 / 160 MHz)
 - Backhaul: mesh-controlled, not fixed. First round looked like a star; a later reboot re-formed a chain (gateway -> node A -> node B). Verify per node with `wlanconfig ath15 list` and `iw dev ath16 link`.
 - Client: moved to 5 GHz ch52, ~80-100 Mbps
+- VoWiFi: registers over IPv6/NAT64 and survives both ODU (prefix rotation) and gateway (tmpfs wipe) reboots; the phone re-establishes the IPsec tunnel by itself
