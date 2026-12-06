@@ -397,6 +397,120 @@ hostapd_cli -p /var/run/hostapd-wifi0 -i ath03 enable
 
 ---
 
+## 10. VoWiFi: prefix rotation, mesh clients and DNS64 persistence
+
+### Why
+
+After the IPv6 passthrough was working, Wi-Fi Calling still failed after a
+while. Three separate regressions were found:
+
+1. **The WAN `/64` rotated.** The ISP replaced the delegated prefix. `radvd`
+   still advertised the old prefix, clients kept old addresses, and the
+   upstream router could no longer route replies to them.
+2. **Phones behind a mesh node were invisible to the neighbour scan.** The
+   watchdog built proxy-NDP entries and `/128` return routes from
+   `ip -6 neigh show dev br-lan`. A phone associated to a mesh node often
+   never appears there, so its global address had no proxy entry and no
+   return route; every reply from the ePDG was dropped upstream.
+3. **Nokia rewrote the resolver files on the WAN event.** `/etc/dns_resolv_ipv4*.conf`,
+   `/etc/resolv.conf`, the secure-DNS file and the global proxy file were
+   replaced with the old plain resolver. That resolver does **not** synthesise
+   AAAA records, so the phone stopped seeing the ePDG's IPv6/NAT64 address and
+   fell back to the dead IPv4 path.
+
+The IPsec tunnel itself was never the problem: once DNS64 was restored, a
+full IKEv2 + ESP exchange completed over NAT64.
+
+### What changed in `scripts/07-vowifi-ipv6-setup.sh`
+
+- Prefix detection only accepts a global on-link `/64` (never `fe80::`/ULA),
+  and keeps the previous `radvd` config if the prefix is briefly missing.
+- Recent-but-stale prefixes are re-advertised with preferred lifetime 0, so
+  clients stop using them.
+- Proxy NDP and `/128` return routes are built from **both** the neighbour
+  table and `conntrack -L -f ipv6` sources in the current prefix.
+- On every pass the watchdog re-asserts the upstream DNS64 resolver from
+  `/tmp/resolv.conf.auto` (only if that server actually answers
+  `ipv4only.arpa` with a `64:ff9b::` address). Vendor files are backed up once
+  to `/etc/vowifi-ipv6.dns.bak/`.
+- `scripts/08-vowifi-ipv6-rollback.sh` restores those resolver files.
+
+### Commands
+
+```sh
+# on the gateway, with the updated scripts
+sh scripts/07-vowifi-ipv6-setup.sh
+
+# watch the watchdog adapt to a new prefix / restored DNS64
+tail -f /tmp/vowifi-ipv6.log
+```
+
+### Verify
+
+```sh
+# current prefix and radvd
+ip -6 addr show dev eth0 scope global
+grep -E 'prefix|AdvPreferredLifetime' /etc/radvd.conf
+
+# mesh client got a proxy entry and return route
+ip -6 neigh show proxy
+ip -6 route show dev br-lan | grep '/128'
+
+# DNS64 is back
+nslookup -type=AAAA ipv4only.arpa 127.0.0.1
+nslookup -type=AAAA <EPDG_FQDN> 127.0.0.1
+
+# tunnel is real
+conntrack -L -f ipv6 | grep -E 'dport=4500|proto=50'
+tcpdump -i eth0 -n 'udp port 500 or udp port 4500 or proto 50'
+```
+
+Expected after a phone toggle:
+
+```text
+<PHONE_IPV6>.500 > <EPDG_NAT64_IPV6>.500: isakmp: parent_sa ikev2_init[I]
+<EPDG_NAT64_IPV6>.500 > <PHONE_IPV6>.500: isakmp: parent_sa ikev2_init[R]
+<PHONE_IPV6>.4500 > <EPDG_NAT64_IPV6>.4500: NONESP-encap: isakmp: child_sa ikev2_auth[I]
+<EPDG_NAT64_IPV6>.4500 > <PHONE_IPV6>.4500: NONESP-encap: isakmp: child_sa ikev2_auth[R]
+<PHONE_IPV6>.4500 > <EPDG_NAT64_IPV6>.4500: UDP-encap: ESP(spi=...)
+<EPDG_NAT64_IPV6>.4500 > <PHONE_IPV6>.4500: UDP-encap: ESP(spi=...)
+```
+
+`conntrack` must show the UDP 4500 flow without `[UNREPLIED]`. A raw `proto 50`
+flow can stay `[UNREPLIED]` when NAT-T is in use; the 4500 flow is the one that
+matters.
+
+### Rollback
+
+```sh
+sh scripts/08-vowifi-ipv6-rollback.sh
+```
+
+The rollback restores the resolver files from `/etc/vowifi-ipv6.dns.bak/` and
+restarts `dnsmasq`.
+
+### Trade-off: ad filtering is off while DNS64 is active
+
+Nokia's `dnsmasq` ignores explicit `server=` lines, so the only reliable way
+to get DNS64 AAAA answers is to point the router's resolver at the upstream
+ISP resolver (`<UPSTREAM_DNS>`). That resolver does not do ad filtering.
+Keep this in mind if you also rely on AdGuard/NextDNS filtering: VoWiFi and
+DNS-based ad blocking currently share the same resolver.
+
+### What this still does not fix
+
+- **IMS registration / the Wi-Fi Calling icon.** The IPsec tunnel can be up
+  and `[ASSURED]` while the phone still shows no icon, because the carrier's
+  IMS core can reject the registration. Check the phone's Wi-Fi Calling
+  setting, carrier provisioning and the ePDG hostname the phone resolves.
+- **Weak 5 GHz / two-hop mesh.** A flapping tunnel is often a radio problem,
+  not a routing problem. Ethernet backhaul and a better 5 GHz link are the
+  real fixes.
+- **Dead IPv4 ePDG.** IPv4 IKEv2 to the carrier ePDG still gets no reply. The
+  working path is IPv6/NAT64.
+
+---
+
 ## Net effect
 
 - 2.4 GHz: ch1 -> ch11

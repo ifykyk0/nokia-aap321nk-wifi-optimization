@@ -96,6 +96,23 @@ sysctl -w net.ipv6.conf."$WAN_DEV".forwarding=0 >/dev/null 2>&1 || true
 sysctl -w net.ipv6.conf."$WAN_DEV".proxy_ndp=0 >/dev/null 2>&1 || true
 sysctl -w net.ipv6.conf.all.proxy_ndp=0 >/dev/null 2>&1 || true
 
+echo "Restoring resolver files ..."
+if [ -d /etc/vowifi-ipv6.dns.bak ]; then
+  for f in /etc/vowifi-ipv6.dns.bak/*; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in
+      dns_resolv_ipv4.conf|dns_resolv_ipv4_hsi.conf|dns_resolv_ipv4_iptv.conf|resolv.conf)
+        cp -f "$f" "/etc/$(basename "$f")" 2>/dev/null || true ;;
+      securedns_resolv_ipv4.conf)
+        cp -f "$f" /etc/configs/securedns_resolv_ipv4.conf 2>/dev/null || true ;;
+      resolv_global_v4_proxy.conf)
+        cp -f "$f" /configs/etc/resolv_global_v4_proxy.conf 2>/dev/null || true ;;
+    esac
+  done
+  /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+  rm -rf /etc/vowifi-ipv6.dns.bak
+fi
+
 echo "Removing installed files ..."
 rm -f /etc/vowifi-ipv6-rules.sh
 rm -f /etc/vowifi-ipv6.sh

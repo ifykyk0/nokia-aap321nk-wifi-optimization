@@ -303,6 +303,29 @@ Expected: a global IPv6 address, or a NAT64 address such as
 > This rule affects all LAN clients, not only the phone. If you do not want
 > that, add a source match for the phone's IPv4 address.
 
+The router's own upstream resolver must also be a DNS64 resolver. On this
+device Nokia rewrites the resolver files on every WAN event (renewal, prefix
+rotation), which silently replaces the DNS64 resolver with a plain one:
+
+```sh
+DNS64_UPSTREAM=$(awk '/^nameserver /{print $2; exit}' /tmp/resolv.conf.auto)
+nslookup -type=AAAA ipv4only.arpa "$DNS64_UPSTREAM"   # must return 64:ff9b::...
+
+for f in /etc/dns_resolv_ipv4.conf /etc/dns_resolv_ipv4_hsi.conf \
+         /etc/dns_resolv_ipv4_iptv.conf /etc/resolv.conf; do
+  printf 'nameserver %s\n' "$DNS64_UPSTREAM" > "$f"
+done
+/etc/init.d/dnsmasq restart
+```
+
+`scripts/07` does this on every watchdog pass and keeps a one-time backup in
+`/etc/vowifi-ipv6.dns.bak/`; `scripts/08` restores it. Without this step a WAN
+renewal removes DNS64, the ePDG loses its AAAA record, and the phone falls
+back to the dead IPv4 path.
+
+> Trade-off: the ISP resolver does not do ad filtering. While DNS64 is active,
+> AdGuard/NextDNS filtering is effectively disabled.
+
 ### 6.7 Make it persistent
 
 The manual rules above disappear on reboot or `fw3 reload`. The repo includes
@@ -329,9 +352,14 @@ The watchdog:
 - rewrites `/etc/radvd.conf` only when the prefix or RDNSS changes;
 - starts `ndk_radvd` if it is not running;
 - adds the `FORWARD_IPV6_PREFIX` ACCEPT rule if it is missing;
-- adds proxy-NDP and `/128` routes for every global LAN neighbour;
+- adds proxy-NDP and `/128` routes for every global LAN neighbour **and** for
+  every IPv6 source seen in `conntrack` in the current prefix (phones behind a
+  mesh node often never appear in the gateway's neighbour table);
+- re-advertises recent-but-stale prefixes with preferred lifetime 0;
 - prunes proxy entries from an old prefix;
-- re-adds the DNS DNAT rules if a firewall reload removed them.
+- re-adds the DNS DNAT rules if a firewall reload removed them;
+- re-asserts the upstream DNS64 resolver if Nokia rewrote the resolver files
+  on a WAN event.
 
 The rules script is safe to run from several places (boot, `firewall.user`,
 the watchdog, a manual setup). It takes an atomic `mkdir` lock on
@@ -496,6 +524,18 @@ kill -HUP $(pidof ndk_radvd)
 
 # 7. Remove the installed files
 rm -f /etc/vowifi-ipv6-rules.sh /etc/vowifi-ipv6.sh /etc/init.d/vowifi-ipv6
+
+# 8. Restore the resolver files if the watchdog changed them
+if [ -d /etc/vowifi-ipv6.dns.bak ]; then
+  for f in dns_resolv_ipv4.conf dns_resolv_ipv4_hsi.conf \
+           dns_resolv_ipv4_iptv.conf resolv.conf; do
+    cp -f "/etc/vowifi-ipv6.dns.bak/$f" "/etc/$f" 2>/dev/null || true
+  done
+  cp -f /etc/vowifi-ipv6.dns.bak/securedns_resolv_ipv4.conf /etc/configs/ 2>/dev/null || true
+  cp -f /etc/vowifi-ipv6.dns.bak/resolv_global_v4_proxy.conf /configs/etc/ 2>/dev/null || true
+  /etc/init.d/dnsmasq restart
+  rm -rf /etc/vowifi-ipv6.dns.bak
+fi
 ```
 
 Reboot afterwards to confirm that the old behavior is fully restored.
@@ -518,6 +558,9 @@ Reboot afterwards to confirm that the old behavior is fully restored.
 | Works until reboot | watchdog not enabled | `ls -l /etc/rc.d/*vowifi*` |
 | Works until `fw3 reload` | firewall.user hook missing | `tail -6 /etc/firewall.user` |
 | Prefix changed, clients broken | old proxy/route still present | `tail -20 /tmp/vowifi-ipv6.log` |
+| ePDG has no AAAA after a WAN event | Nokia rewrote the resolver files; DNS64 lost | `cat /etc/dns_resolv_ipv4.conf`, `nslookup -type=AAAA ipv4only.arpa 127.0.0.1`, `tail /tmp/vowifi-ipv6.log` |
+| Phone keeps trying IPv4 ePDG | no DNS64 AAAA for the ePDG | same checks as above; the log should show `resolver -> <UPSTREAM_DNS> (DNS64)` |
+| Tunnel `[ASSURED]` but no Wi-Fi Calling icon | carrier IMS registration rejected | check the phone's Wi-Fi Calling setting, carrier provisioning and the ePDG hostname the phone resolves; the IPsec tunnel itself is up |
 
 Useful logs:
 
@@ -536,10 +579,12 @@ tail -50 /tmp/vowifi-ipv6.log
   `ip6tables`, and do not add broad `ACCEPT` rules for `br-lan`.
 - The fix adds exactly one prefix-scoped ACCEPT rule in
   `FORWARD_IPV6_PREFIX`; the final REJECT remains in place for everything else.
-- Proxy NDP is added only for addresses that actually appear as LAN
-  neighbours. The watchdog prunes entries from an old prefix.
-- The DNS DNAT redirects all LAN DNS to the router. Keep the router resolver
-  patched and do not point it at an untrusted server.
+- Proxy NDP is added for addresses that appear as LAN neighbours **or** as
+  IPv6 sources in `conntrack` within the current prefix. The watchdog prunes
+  entries from an old prefix.
+- The DNS DNAT redirects all LAN DNS to the router. While DNS64 is active the
+  router resolver points at the upstream ISP resolver, so DNS-based ad
+  filtering is off. Do not point the resolver at an untrusted server.
 
 ---
 

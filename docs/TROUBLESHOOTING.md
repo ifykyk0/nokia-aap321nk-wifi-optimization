@@ -144,16 +144,43 @@ You lose peak 160 MHz throughput but gain stability.
 
 **Symptom:** the phone connects to Wi-Fi, but Wi-Fi Calling is missing or fails to register. Other clients may also lack a global IPv6 address.
 
-**Cause:** the carrier ePDG is not reachable over IPv4, the LAN has no global IPv6 prefix, and/or Nokia's `FORWARD_IPV6_PREFIX` chain rejects LAN-to-WAN IPv6 with `icmp6-policy-fail`. A resolver without DNS64 also hides the IPv6 ePDG address.
+**Cause:** several independent problems can each break it:
+
+1. the carrier ePDG is not reachable over IPv4;
+2. the LAN has no global IPv6 prefix, or the ISP rotated the prefix and clients kept old addresses;
+3. Nokia's `FORWARD_IPV6_PREFIX` chain rejects LAN-to-WAN IPv6 with `icmp6-policy-fail`;
+4. the resolver does not return DNS64/NAT64 AAAA records for the ePDG — Nokia rewrites the resolver files on every WAN event, which silently removes DNS64;
+5. a phone behind a mesh node has no proxy-NDP entry or `/128` return route, so the ePDG's replies are dropped upstream.
 
 **Quick check:**
 
 ```sh
-ip -6 addr show dev br-lan scope global
+ip -6 addr show dev eth0 scope global
+grep -E 'prefix|AdvPreferredLifetime' /etc/radvd.conf
 ip6tables -S FORWARD_IPV6_PREFIX | head
 ip -6 neigh show proxy
-conntrack -L | grep -E 'dport=4500|proto=50'
+ip -6 route show dev br-lan | grep '/128'
+nslookup -type=AAAA ipv4only.arpa 127.0.0.1
+nslookup -type=AAAA <EPDG_FQDN> 127.0.0.1
+conntrack -L -f ipv6 | grep -E 'dport=4500|proto=50'
+tail -20 /tmp/vowifi-ipv6.log
 ```
+
+A working setup shows: the current `/64` in `radvd.conf`, the phone's address
+in the proxy table, a `/128` route to `br-lan`, a `64:ff9b::...` AAAA for the
+ePDG, and a UDP 4500 flow without `[UNREPLIED]`.
+
+**If it worked and then stopped:** check whether the WAN prefix rotated
+(`ip -6 addr show dev eth0 scope global`) and whether the resolver files went
+back to a non-DNS64 server (`cat /etc/dns_resolv_ipv4.conf`). The watchdog log
+should show `radvd updated prefix=...` and `resolver -> ... (DNS64)`. Re-run
+the installer if the watchdog is not enabled.
+
+**If the tunnel is `[ASSURED]` but the icon is still missing:** the IPsec path
+is fine; the carrier's IMS core is rejecting the registration. Check the
+phone's Wi-Fi Calling setting, carrier provisioning and the ePDG hostname the
+phone resolves. A weak 5 GHz link or a two-hop mesh backhaul can also make the
+tunnel flap, so the icon never stays.
 
 **Fix:** follow [`VOWIFI-IPV6.md`](VOWIFI-IPV6.md), or run the installer:
 

@@ -37,17 +37,30 @@ if [ ! -x /sbin/ndk_radvd ] && ! pidof ndk_radvd >/dev/null 2>&1; then
   echo "Warning: ndk_radvd not found. Router advertisements will not work." >&2
 fi
 
-# Prefer the prefix of the address the kernel actually uses for egress.
-# This avoids picking a stale /64 when two prefixes are briefly present on
-# the WAN interface during a DHCPv6-PD rotation.
-SRC6=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null \
-  | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')
-if [ -n "$SRC6" ]; then
-  PREFIX=$(echo "$SRC6" | cut -d: -f1-4)::/64
-else
-  PREFIX=$(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
-    | awk '$1 ~ /^[23][0-9a-fA-F]*:/ && $1 ~ /\/64$/ {print $1; exit}')
-fi
+# Prefer the on-link /64 that contains the address the kernel uses for
+# egress. Falls back to the first global on-link /64. Link-local and ULA
+# prefixes are never returned: advertising those breaks radvd and clients.
+pick_prefix() {
+  _src=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null \
+    | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+  _src4=$(echo "$_src" | cut -d: -f1-4)
+  _first=""
+  for _r in $(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
+    | awk '$1 ~ /^[23][0-9a-fA-F]*:.*\/64$/ {print $1}'); do
+    _r4=$(echo "$_r" | cut -d: -f1-4)
+    [ -z "$_first" ] && _first="$_r"
+    if [ -n "$_src4" ] && [ "$_r4" = "$_src4" ]; then
+      echo "$_r"
+      return 0
+    fi
+  done
+  [ -n "$_first" ] && echo "$_first"
+}
+PREFIX=$(pick_prefix)
+case "$PREFIX" in
+  [23]*::/64) ;;
+  *) PREFIX="" ;;
+esac
 if [ -z "$PREFIX" ]; then
   echo "Warning: no global /64 on $WAN_DEV yet." >&2
   echo "The watchdog will apply prefix rules when IPv6 appears." >&2
@@ -104,18 +117,34 @@ do
 done
 
 # --- 2. Detect the upstream global /64 ----------------------------------
-# Use the address the kernel selects for egress so a stale /64 that is
-# briefly still present on the WAN interface cannot be mistaken for current.
+# Prefer the on-link /64 that contains the address the kernel uses for
+# egress. This avoids picking a stale /64 when two prefixes are briefly
+# present during a DHCPv6-PD rotation, and it can never return a
+# link-local/ULA prefix (which would break radvd).
+pick_prefix() {
+  _src=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null \
+    | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+  _src4=$(echo "$_src" | cut -d: -f1-4)
+  _first=""
+  for _r in $(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
+    | awk '$1 ~ /^[23][0-9a-fA-F]*:.*\/64$/ {print $1}'); do
+    _r4=$(echo "$_r" | cut -d: -f1-4)
+    [ -z "$_first" ] && _first="$_r"
+    if [ -n "$_src4" ] && [ "$_r4" = "$_src4" ]; then
+      echo "$_r"
+      return 0
+    fi
+  done
+  [ -n "$_first" ] && echo "$_first"
+}
+
 PREFIX=""
 for i in 1 2 3 4 5; do
-  SRC6=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null \
-    | awk '{for (j = 1; j <= NF; j++) if ($j == "src") { print $(j + 1); exit }}')
-  if [ -n "$SRC6" ]; then
-    PREFIX=$(echo "$SRC6" | cut -d: -f1-4)::/64
-  else
-    PREFIX=$(ip -6 route show dev "$WAN_DEV" proto kernel 2>/dev/null \
-      | awk '$1 ~ /^[23][0-9a-fA-F]*:/ && $1 ~ /\/64$/ {print $1; exit}')
-  fi
+  PREFIX=$(pick_prefix)
+  case "$PREFIX" in
+    [23]*::/64) ;;
+    *) PREFIX="" ;;
+  esac
   [ -n "$PREFIX" ] && break
   sleep 1
 done
@@ -140,6 +169,8 @@ if [ -n "$PREFIX" ]; then
     awk -v p="$PREFIX" -v now="$NOW" -v keep="$PREFIX_RETENTION" '
       BEGIN { found = 0 }
       {
+        # Never keep link-local/ULA or otherwise malformed entries.
+        if ($1 !~ /^[23][0-9a-fA-F:]*::\/64$/) next
         if ($1 == p) { print p, now; found = 1; next }
         if (NF >= 2) { if (now - $2 <= keep) print $1, $2 }
         else if (NF == 1) print $1, now
@@ -176,6 +207,18 @@ RDNSS=$(ip -6 addr show dev "$LAN_DEV" scope link 2>/dev/null \
   | awk '/inet6 fe80/{print $2}' | cut -d/ -f1 | head -n1)
 [ -n "$RDNSS" ] || RDNSS="fe80::1"
 
+start_radvd() {
+  [ -n "$(pidof ndk_radvd)" ] && return 0
+  [ -x /sbin/ndk_radvd ] || return 0
+  # A pidfile left behind by a crashed instance makes the daemon exit.
+  if [ -f /var/run/radvd.pid ]; then
+    _op=$(cat /var/run/radvd.pid 2>/dev/null)
+    [ -n "$_op" ] && [ -d "/proc/$_op" ] || rm -f /var/run/radvd.pid
+  fi
+  /sbin/ndk_radvd -C "$RADVD_CONF" -m stderr >/dev/null 2>&1 &
+  log "started ndk_radvd"
+}
+
 TMP="/etc/radvd.conf.vowifi.$$"
 {
   echo "interface $LAN_DEV"
@@ -202,6 +245,7 @@ TMP="/etc/radvd.conf.vowifi.$$"
     if [ -f "$PREFIX_STATE" ]; then
       while read -r OP OTS; do
         [ -n "$OP" ] || continue
+        case "$OP" in [23]*::/64) ;; *) continue ;; esac
         [ "$OP" = "$PREFIX" ] && continue
         [ -n "$OTS" ] || OTS=0
         [ $((NOW - OTS)) -gt "$PREFIX_RETENTION" ] && continue
@@ -225,29 +269,46 @@ TMP="/etc/radvd.conf.vowifi.$$"
   echo "};"
 } > "$TMP"
 
-if ! cmp -s "$TMP" "$RADVD_CONF"; then
+if [ -z "$PREFIX" ] && grep -q '^[[:space:]]*prefix ' "$RADVD_CONF" 2>/dev/null; then
+  # Transient prefix loss (DHCPv6 renewal or rotation). Keep advertising the
+  # last known prefix instead of tearing IPv6 down for every client.
+  rm -f "$TMP"
+  start_radvd
+  log "no global prefix yet; keeping existing radvd config"
+elif ! cmp -s "$TMP" "$RADVD_CONF"; then
   cp -f "$RADVD_CONF" "$RADVD_CONF.bak" 2>/dev/null || true
   mv -f "$TMP" "$RADVD_CONF"
   if [ -n "$(pidof ndk_radvd)" ]; then
     kill -HUP $(pidof ndk_radvd) 2>/dev/null || true
-  elif [ -x /sbin/ndk_radvd ]; then
-    /sbin/ndk_radvd -C "$RADVD_CONF" -m stderr >/dev/null 2>&1 &
+  else
+    start_radvd
   fi
   log "radvd updated prefix=${PREFIX:-none} rdnss=$RDNSS"
 else
   rm -f "$TMP"
-  if [ -z "$(pidof ndk_radvd)" ] && [ -x /sbin/ndk_radvd ]; then
-    /sbin/ndk_radvd -C "$RADVD_CONF" -m stderr >/dev/null 2>&1 &
-    log "started ndk_radvd"
-  fi
+  start_radvd
 fi
 
 # --- 5. Proxy NDP + /128 return routes for LAN global addresses ---------
 if [ -n "$NET" ]; then
   OWN=$(ip -6 addr show 2>/dev/null | awk '/inet6/{print $2}' | cut -d/ -f1)
-  ip -6 neigh show dev "$LAN_DEV" 2>/dev/null | while read -r addr rest; do
-    case "$addr" in ${NET}:*) ;; *) continue ;; esac
-    case "$rest" in *lladdr*) ;; *) continue ;; esac
+  {
+    # Clients present in the neighbour table.
+    ip -6 neigh show dev "$LAN_DEV" 2>/dev/null | while read -r addr rest; do
+      case "$addr" in ${NET}:*) ;; *) continue ;; esac
+      case "$rest" in *lladdr*) ;; *) continue ;; esac
+      echo "$addr"
+    done
+    # Clients that only appear as conntrack sources. Phones behind a mesh
+    # node often never enter the gateway's neighbour table, so a neighbour
+    # scan alone leaves them without a proxy NDP entry and /128 return
+    # route; upstream then drops every reply addressed to them.
+    if command -v conntrack >/dev/null 2>&1; then
+      conntrack -L -f ipv6 2>/dev/null \
+        | grep -oE "src=${NET}:[0-9a-fA-F:]+" | sed 's/^src=//'
+    fi
+  } | sort -u | while read -r addr; do
+    [ -n "$addr" ] || continue
     echo "$OWN" | grep -qx "$addr" && continue
     ip -6 neigh replace proxy "$addr" dev "$WAN_DEV" 2>/dev/null || true
     ip -6 route replace "$addr/128" dev "$LAN_DEV" 2>/dev/null || true
@@ -292,6 +353,57 @@ if [ -n "$LAN_IP" ] && iptables -t nat -nL PREROUTING >/dev/null 2>&1; then
       log "removed $((N - 1)) duplicate DNS DNAT $proto rule(s) -> $LAN_IP"
     fi
   done
+fi
+
+# --- 7. Keep the resolver on the upstream DNS64 server ------------------
+# Nokia's app daemon rewrites /etc/dns_resolv_ipv4*.conf, /etc/resolv.conf,
+# the secure-DNS file and the global proxy file on WAN events (renewal,
+# prefix rotation). That silently replaces the DNS64 resolver with a plain
+# one, so the phone stops getting AAAA records for the ePDG and falls back
+# to the dead IPv4 path. Re-assert the upstream resolver on every pass; it
+# is a no-op when the files already match.
+DNS64_UPSTREAM=""
+if [ -r /tmp/resolv.conf.auto ]; then
+  DNS64_UPSTREAM=$(awk '/^[[:space:]]*nameserver[[:space:]]/{print $2; exit}' /tmp/resolv.conf.auto)
+fi
+case "$DNS64_UPSTREAM" in
+  ""|127.*|0.0.0.0|::1) DNS64_UPSTREAM="" ;;
+esac
+if [ -n "$DNS64_UPSTREAM" ] && command -v nslookup >/dev/null 2>&1; then
+  # Switch only when the candidate actually synthesises AAAA (DNS64).
+  nslookup -type=AAAA ipv4only.arpa "$DNS64_UPSTREAM" 2>/dev/null \
+    | grep -q '64:ff9b::' || DNS64_UPSTREAM=""
+fi
+if [ -n "$DNS64_UPSTREAM" ]; then
+  DNS_BAK="/etc/vowifi-ipv6.dns.bak"
+  mkdir -p "$DNS_BAK" 2>/dev/null || true
+  DNS_CHANGED=0
+  for f in /etc/dns_resolv_ipv4.conf /etc/dns_resolv_ipv4_hsi.conf \
+           /etc/dns_resolv_ipv4_iptv.conf /etc/resolv.conf; do
+    [ -f "$f" ] || continue
+    [ -f "$DNS_BAK/$(basename "$f")" ] || cp -f "$f" "$DNS_BAK/$(basename "$f")" 2>/dev/null || true
+    if [ "$(cat "$f" 2>/dev/null)" != "nameserver $DNS64_UPSTREAM" ]; then
+      printf 'nameserver %s\n' "$DNS64_UPSTREAM" > "$f" 2>/dev/null && DNS_CHANGED=1
+    fi
+  done
+  f=/etc/configs/securedns_resolv_ipv4.conf
+  if [ -f "$f" ]; then
+    [ -f "$DNS_BAK/$(basename "$f")" ] || cp -f "$f" "$DNS_BAK/$(basename "$f")" 2>/dev/null || true
+    if [ "$(cat "$f" 2>/dev/null)" != "$DNS64_UPSTREAM" ]; then
+      printf '%s' "$DNS64_UPSTREAM" > "$f" 2>/dev/null && DNS_CHANGED=1
+    fi
+  fi
+  f=/configs/etc/resolv_global_v4_proxy.conf
+  if [ -f "$f" ]; then
+    [ -f "$DNS_BAK/$(basename "$f")" ] || cp -f "$f" "$DNS_BAK/$(basename "$f")" 2>/dev/null || true
+    if [ "$(cat "$f" 2>/dev/null)" != "$DNS64_UPSTREAM|" ]; then
+      printf '%s|\n' "$DNS64_UPSTREAM" > "$f" 2>/dev/null && DNS_CHANGED=1
+    fi
+  fi
+  if [ "$DNS_CHANGED" -eq 1 ]; then
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+    log "resolver -> $DNS64_UPSTREAM (DNS64)"
+  fi
 fi
 
 exit 0

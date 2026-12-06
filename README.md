@@ -510,6 +510,13 @@ If `nsshtb`, `ecm` and `nf_flow_table_hw` are present, NSS/ECM offload is alread
 
 If Wi-Fi Calling does not register and the carrier ePDG is only reachable over IPv6, use the IPv6 passthrough helper. It advertises the WAN `/64` on the LAN, answers proxy NDP upstream, keeps a `/128` return route per client, adds one scoped `ACCEPT` rule in Nokia's `FORWARD_IPV6_PREFIX` chain, and redirects client DNS to the router for DNS64/NAT64 AAAA answers.
 
+The watchdog also handles two things that silently break VoWiFi later:
+
+- **Prefix rotation:** it follows the new WAN `/64`, re-advertises old prefixes with preferred lifetime 0, and rebuilds proxy-NDP/`/128` entries.
+- **Resolver drift:** Nokia rewrites the resolver files on WAN events, which removes DNS64. The watchdog re-asserts the upstream DNS64 resolver and backs up the vendor files.
+
+Phones behind a mesh node often never appear in the gateway's neighbour table, so the watchdog also discovers client addresses from `conntrack`.
+
 ```sh
 sh scripts/07-vowifi-ipv6-setup.sh
 ```
@@ -519,10 +526,11 @@ Verify:
 ```sh
 ip6tables -S FORWARD_IPV6_PREFIX | head
 ip -6 neigh show proxy
-conntrack -L | grep -E 'dport=4500|proto=50'
+nslookup -type=AAAA ipv4only.arpa 127.0.0.1
+conntrack -L -f ipv6 | grep -E 'dport=4500|proto=50'
 ```
 
-Expected: the IPsec flow shows `[ASSURED]` and the phone displays Wi-Fi Calling.
+Expected: the ePDG resolves to a `64:ff9b::` address, the IPsec flow shows `[ASSURED]`, and the phone displays Wi-Fi Calling. If the tunnel is `[ASSURED]` but the icon is still missing, the IPsec path is fine and the carrier's IMS registration is being rejected.
 
 Rollback:
 
@@ -532,7 +540,7 @@ sh scripts/08-vowifi-ipv6-rollback.sh
 
 Full root cause, exact commands, verification and troubleshooting: [`docs/VOWIFI-IPV6.md`](docs/VOWIFI-IPV6.md).
 
-> This exposes global IPv6 to LAN clients. The vendor IPv6 firewall stays enabled; only one prefix-scoped `ACCEPT` rule is added. Do not run it on an IPv4-only ISP.
+> This exposes global IPv6 to LAN clients. The vendor IPv6 firewall stays enabled; only one prefix-scoped `ACCEPT` rule is added. Do not run it on an IPv4-only ISP. While DNS64 is active the router resolver points at the upstream ISP resolver, so DNS-based ad filtering is off.
 
 ---
 
